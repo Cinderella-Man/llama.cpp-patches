@@ -1,0 +1,5 @@
+summary="-sm tensor: prompts overlap the cards' exchange with compute (two devices, on by default; Qwen 3.5/3.8 token chunks)"
+backend="cuda"
+status="stable"
+depends="cuda-allreduce-lanes"
+switches="GGML_META_ASYNC_AR=0|1 LLAMA_TP_CHUNKS=<k>"

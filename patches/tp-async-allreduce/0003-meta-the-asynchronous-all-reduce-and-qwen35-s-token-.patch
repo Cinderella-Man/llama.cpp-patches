@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:50:19 +0100
+Subject: [PATCH 3/3] meta: the asynchronous all-reduce and qwen35's token
+ chunks on by default for two devices
+
+With the VRAMShare NCCL fork on two RTX 3090s (CUDA P2P) prompts gain 8-9 % (pp2048 2108 -> 2277, pp4096 2067 ->
+2247), with NVIDIA's NCCL 1-5 %; generation is unchanged; three devices gained 0.6 %, so they keep it off.
+GGML_META_ASYNC_AR=0 turns it off, =1 on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend-meta.cpp | 12 +++++++++---
+ src/models/qwen35.cpp          | 15 ++++++++-------
+ 2 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 13ef8ce6c..fa74ee383 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2032,7 +2032,8 @@ struct ggml_backend_meta_context {
+     void *                               comm_ctx       = nullptr;
+     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+ 
+-    // Asynchronous all-reduce (GGML_META_ASYNC_AR=1, if the backend has ggml_backend_comm_allreduce_tensor_async):
++    // Asynchronous all-reduce (GGML_META_ASYNC_AR=1, the default for two devices; if the backend has
++    // ggml_backend_comm_allreduce_tensor_async):
+     // each all-reduce is issued asynchronously and a later subgraph waits for it only if it reads the reduced tensor,
+     // so independent subgraphs in between (e.g. a model's token chunks) overlap the communication.
+     typedef bool (*comm_allreduce_async_t)(void * comm_ctx, struct ggml_tensor ** tensors, int slot);
+@@ -2077,10 +2078,15 @@ struct ggml_backend_meta_context {
+             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
+             comm_allreduce_async = (comm_allreduce_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_async");
+             comm_wait            = (comm_wait_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_wait");
++            // On by default for exactly two devices (with the VRAMShare NCCL fork, two RTX 3090s: prompts +8-9 %, with
++            // NVIDIA's NCCL +1-5 %, generation unchanged; three devices +0.6 %, so they keep it off), GGML_META_ASYNC_AR=0
++            // turns it off, =1 on. The model's token chunks (models/qwen35.cpp) follow the same rule.
+             const char * env = getenv("GGML_META_ASYNC_AR");
+-            async_ar = env != nullptr && atoi(env) != 0 && comm_allreduce_async != nullptr && comm_wait != nullptr;
++            const bool want  = env != nullptr ? atoi(env) != 0 : n_devs == 2;
++            async_ar = want && comm_allreduce_async != nullptr && comm_wait != nullptr;
+             if (async_ar) {
+-                GGML_LOG_INFO("%s: asynchronous all-reduce (GGML_META_ASYNC_AR)\n", __func__);
++                GGML_LOG_INFO("%s: asynchronous all-reduce (GGML_META_ASYNC_AR%s)\n", __func__,
++                              env != nullptr ? "" : ", the default for two devices");
+             }
+         }
+     }
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 00ab1734e..4817ea2a5 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -171,11 +171,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+     // Tensor parallelism: each layer's output projection and FFN in token chunks, ordered so that chunk c+1 does not
+-    // read chunk c's results; with the meta backend's asynchronous all-reduce (GGML_META_ASYNC_AR=1) the all-reduce of
+-    // one chunk then runs while the next chunk computes. LLAMA_TP_CHUNKS=k forces k chunks (0: none; chunks of at
+-    // least LLAMA_TP_CHUNK_MIN tokens, default 64); unset, 2 chunks when the asynchronous all-reduce is on and each
+-    // chunk gets at least 512 tokens: smaller chunks cost more than the overlap wins (every chunk reads the weights
+-    // again). Not in the last layer (it may crop to the outputs).
++    // read chunk c's results; with the meta backend's asynchronous all-reduce (GGML_META_ASYNC_AR=1, the default for two
++    // devices) the all-reduce of one chunk then runs while the next chunk computes. LLAMA_TP_CHUNKS=k forces k chunks
++    // (0: none; chunks of at least LLAMA_TP_CHUNK_MIN tokens, default 64); unset, 2 chunks when the asynchronous
++    // all-reduce is on and each chunk gets at least 512 tokens: smaller chunks cost more than the overlap wins (every
++    // chunk reads the weights again; 3 chunks were slower than 2 on two RTX 3090s, 4 level at 4096 tokens). Not in the
++    // last layer (it may crop to the outputs).
+     int n_chunks = 1;
+     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+         const char * e_k     = getenv("LLAMA_TP_CHUNKS");
+@@ -187,8 +188,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+             if (k > 1 && n_tokens >= (int64_t) k * min_rows) {
+                 n_chunks = k;
+             }
+-        } else if (e_async != nullptr && atoi(e_async) != 0 && n_tokens >= 2 * 512) {
+-            n_chunks = 2;
++        } else if ((e_async != nullptr ? atoi(e_async) != 0 : model.get_split_state_ud.n_devices == 2) && n_tokens >= 2 * 512) {
++            n_chunks = 2;  // the asynchronous all-reduce is on (asked for, or the default for two devices)
+         }
+     }
+     const int64_t chunk_rows = ((n_tokens + n_chunks - 1) / n_chunks + 31) / 32 * 32;

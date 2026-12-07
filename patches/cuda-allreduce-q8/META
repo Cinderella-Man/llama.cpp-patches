@@ -1,0 +1,5 @@
+summary="CUDA -sm tensor over CUDA P2P: prompt sums sent as int8 (+8 to +24 % prompt speed on RTX 3090s)"
+backend="cuda"
+status="experimental"
+depends="cuda-allreduce-lanes tp-async-allreduce"
+switches="GGML_CUDA_ALLREDUCE=q8 GGML_CUDA_AR_Q8_MIN_NE=<values> GGML_CUDA_AR_Q8_MODE=owner|ring|owner3 GGML_CUDA_AR_Q8_ROTATE=0 GGML_CUDA_AR_Q8_BITS=4"

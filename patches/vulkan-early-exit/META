@@ -1,0 +1,5 @@
+summary="Vulkan: no crash at exit with NVIDIA's 615 driver (devices released before the driver unloads)"
+backend="vulkan"
+status="stable"
+depends=""
+switches="GGML_VK_EXIT_DEBUG=1 (prints each device released)"

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:36:39 +0100
+Subject: [PATCH] ggml-backend: GGML_SCHED_OFFLOAD_PEER: offload large batches
+ from a lower-priority GPU too (experiment)
+
+The scheduler offloads an op whose weights sit in host memory (CPU layers) to a higher-priority GPU when the batch is
+large (op offload: the weights are copied over per batch). With GGML_SCHED_OFFLOAD_PEER set, weights on a
+lower-priority GPU are treated the same way: a small card holding a model's overflow layers keeps computing single
+tokens itself, while prompt batches run on the faster card listed first (-dev fast,slow). Off by default; with the
+variable unset nothing changes.
+
+Measured on this branch (Qwen3.8-27B UD-Q3_K_XL, 12.2 GiB; RTX 3080 12 GB + Radeon RX 470 4 GB; Vulkan; layer
+split -dev Vulkan1,Vulkan0 -ts 10,3; -b 2048 -ub 2048; amdgpu at its default power settings): pp2048 309 t/s
+against 118 without the variable, tg128 20.0 against 21.3. Perplexity the same within the error (6.1099 against
+6.1029, 24 chunks of 512 tokens).
+
+Limits: with a 32K context (-c 32768) the scheduler planned a 19-25 GB buffer on the 3080 and the allocation failed:
+more than the weights gets copied (the slower card's KV cache views, probably). Not fixed. Cross-device copies in the
+Vulkan backend go through host memory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 91b63bc95..dd8e97fca 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1403,7 +1403,13 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+                 // check if a backend with higher prio wants to offload the op
+-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
++                const bool host_weights = src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer);
++                // experiment, GGML_SCHED_OFFLOAD_PEER=1: weights on a lower-priority GPU (a small card holding a
++                // model's overflow layers) are offloaded like weights in host memory: large batches (prompts) run
++                // on the faster card listed first, single tokens stay on the card that holds the weights
++                static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr;
++                const bool peer_weights = peer_offload && src_backend_id > 0 && src_backend_id < sched->n_backends - 1;
++                if (sched->op_offload && (host_weights || peer_weights)) {
+                     for (int b = 0; b < src_backend_id; b++) {
+                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                             SET_CAUSE(tensor, "1.off");

@@ -1,0 +1,9 @@
+# Apply order. apply.sh applies any chosen set in this order, after adding what each needs (META depends).
+vulkan-iq-mmvq
+vulkan-allreduce-shared-vram
+vulkan-early-exit
+cuda-allreduce-lanes
+tp-async-allreduce
+tp-split-warning
+cuda-allreduce-q8
+sched-offload-peer

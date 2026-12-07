@@ -1,0 +1,5 @@
+summary="Vulkan: faster generation for i-quant models (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL)"
+backend="vulkan"
+status="stable"
+depends=""
+switches=""

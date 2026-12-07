@@ -1,0 +1,5 @@
+summary="Vulkan -sm tensor: cards add their partial sums in each other's video memory instead of system RAM"
+backend="vulkan"
+status="stable"
+depends=""
+switches="GGML_VK_ALLREDUCE_P2P=1"

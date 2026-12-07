@@ -1,0 +1,5 @@
+summary="-sm tensor: a warning with a working --tensor-split when the cards have different free memory"
+backend="any"
+status="stable"
+depends=""
+switches=""

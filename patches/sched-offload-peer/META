@@ -1,0 +1,5 @@
+summary="Layer split: large prompt batches of a small second card's layers run on the fast first card"
+backend="any"
+status="experimental"
+depends=""
+switches="GGML_SCHED_OFFLOAD_PEER=1"

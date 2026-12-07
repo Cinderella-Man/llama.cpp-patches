@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:26:58 +0100
+Subject: [PATCH 1/3] ggml: asynchronous all-reduce for tensor parallelism
+ (GGML_META_ASYNC_AR)
+
+The meta backend issued every all-reduce on the devices' compute streams,
+so the next subgraph always waited for it, also when it did not read the
+reduced tensor.
+
+With GGML_META_ASYNC_AR=1 and a backend that provides
+ggml_backend_comm_allreduce_tensor_async and ggml_backend_comm_wait, each
+all-reduce is issued asynchronously, and a later subgraph waits only for
+the all-reduces whose tensors it reads (a dependency map built once per
+graph, following sources and view chains). The graph allocator keeps a
+reduced tensor alive until its last reader, so a subgraph that does not
+read it cannot overwrite it while the all-reduce is in flight. Pending
+all-reduces are waited for at the end of the graph. An all-reduce whose
+result the very next subgraph reads stays synchronous (the detour through
+another stream would only add latency: -4.5 % on 512-token batches), and
+before it the compute streams wait for the pending ones, so all-reduces
+keep their order on every device.
+
+CUDA: a tensor of the NCCL lane (nccl, or split above its cut) is reduced
+on a per-device high-priority communication stream after the work enqueued
+so far on the compute stream (BF16 staging in a persistent buffer, one
+event per slot); everything else runs on the compute streams as before.
+
+This only helps when a graph has independent work between an all-reduce
+and its reader, such as a model built in token chunks (next commit). On a
+Tesla V100 + RTX 3090 (Qwen3.8-27B Q8_0, -sm tensor, chunked layers),
+perplexity is identical with and without the asynchronous path (8 x 512,
+every chunk), and generation is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend-meta.cpp  |  94 +++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu | 134 ++++++++++++++++++++++++++++++++
+ 2 files changed, 227 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 815488f88..13ef8ce6c 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -16,6 +16,7 @@
+ #include <set>
+ #include <string>
+ #include <tuple>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -2031,6 +2032,18 @@ struct ggml_backend_meta_context {
+     void *                               comm_ctx       = nullptr;
+     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+ 
++    // Asynchronous all-reduce (GGML_META_ASYNC_AR=1, if the backend has ggml_backend_comm_allreduce_tensor_async):
++    // each all-reduce is issued asynchronously and a later subgraph waits for it only if it reads the reduced tensor,
++    // so independent subgraphs in between (e.g. a model's token chunks) overlap the communication.
++    typedef bool (*comm_allreduce_async_t)(void * comm_ctx, struct ggml_tensor ** tensors, int slot);
++    typedef void (*comm_wait_t)(void * comm_ctx, int slot);
++    static constexpr int                 async_slots          = 64;
++    comm_allreduce_async_t               comm_allreduce_async = nullptr;
++    comm_wait_t                          comm_wait            = nullptr;
++    bool                                 async_ar             = false;
++    uint64_t                             async_slot_next      = 0;
++    std::vector<std::vector<int>>        subgraph_deps; // per subgraph: earlier subgraphs whose reduced tensor it reads
++
+     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
+         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
+         n_reduce_steps = std::ceil(std::log2(n_devs));
+@@ -2061,6 +2074,14 @@ struct ggml_backend_meta_context {
+                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
+             GGML_ASSERT(comm_allreduce != nullptr);
++            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
++            comm_allreduce_async = (comm_allreduce_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_async");
++            comm_wait            = (comm_wait_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_wait");
++            const char * env = getenv("GGML_META_ASYNC_AR");
++            async_ar = env != nullptr && atoi(env) != 0 && comm_allreduce_async != nullptr && comm_wait != nullptr;
++            if (async_ar) {
++                GGML_LOG_INFO("%s: asynchronous all-reduce (GGML_META_ASYNC_AR)\n", __func__);
++            }
+         }
+     }
+ 
+@@ -2535,6 +2556,42 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 cgraph_ij->uid = ggml_graph_next_uid();
+             }
+         }
++
++        // Which earlier all-reduce each subgraph reads (through a source or a chain of views), for GGML_META_ASYNC_AR.
++        // The graph allocator keeps a reduced tensor alive until its last reader, so a subgraph that does not read it
++        // cannot overwrite it while the all-reduce is in flight.
++        if (backend_ctx->async_ar) {
++            auto & bc0 = backend_ctx->backend_configs[0];
++            std::unordered_map<const ggml_tensor *, int> ar_of;
++            for (size_t ig = 0; ig + 1 < n_subgraphs; ig++) {
++                ggml_cgraph * g = bc0.cgraphs[ig].cgraph_main;
++                ar_of[g->nodes[g->n_nodes - 1]] = (int) ig;
++            }
++            backend_ctx->subgraph_deps.assign(n_subgraphs, {});
++            for (size_t ig = 1; ig < n_subgraphs; ig++) {
++                ggml_cgraph * g = bc0.cgraphs[ig].cgraph_main;
++                std::set<int> deps;
++                for (int in = 0; in < g->n_nodes; in++) {
++                    const ggml_tensor * node = g->nodes[in];
++                    for (int is = -1; is < GGML_MAX_SRC; is++) {
++                        const ggml_tensor * t = is < 0 ? node->view_src : node->src[is];
++                        for (; t != nullptr; t = t->view_src) {
++                            auto it = ar_of.find(t);
++                            if (it != ar_of.end() && it->second < (int) ig) {
++                                deps.insert(it->second);
++                            }
++                        }
++                    }
++                }
++                backend_ctx->subgraph_deps[ig].assign(deps.begin(), deps.end());
++            }
++            size_t n_indep = 0;
++            for (size_t ig = 1; ig < n_subgraphs; ig++) {
++                const auto & d = backend_ctx->subgraph_deps[ig];
++                n_indep += d.empty() || d.back() != (int) ig - 1;
++            }
++            GGML_LOG_DEBUG("%s: %zu subgraphs, %zu do not read the all-reduce right before them\n", __func__, n_subgraphs, n_indep);
++        }
+     }
+ 
+     size_t iga = 0; // i graph aux
+@@ -2685,7 +2742,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     };
+ 
+ 
++    const bool async_ar = backend_ctx->async_ar && n_backends > 1 && backend_ctx->subgraph_deps.size() == backend_ctx->n_subgraphs;
++    std::vector<int> pending_slot(async_ar ? backend_ctx->n_subgraphs : 0, -1);
+     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
++        if (async_ar) {
++            for (const int p : backend_ctx->subgraph_deps[i]) {
++                if (pending_slot[p] >= 0) {
++                    backend_ctx->comm_wait(backend_ctx->comm_ctx, pending_slot[p]);
++                    pending_slot[p] = -1;
++                }
++            }
++        }
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+@@ -2704,7 +2771,27 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
+                 }
+-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
++                // Asynchronous only if the next subgraph does not read the result: otherwise it would wait for it at
++                // once, and the detour through the communication stream only adds latency (-4.5 % on 512-token
++                // batches without chunks). Before a synchronous all-reduce, the compute streams wait for the pending
++                // ones, so the all-reduces keep their order on every device (they may share a communicator).
++                const bool next_reads = async_ar && !backend_ctx->subgraph_deps[i + 1].empty() &&
++                    backend_ctx->subgraph_deps[i + 1].back() == (int) i;
++                if (async_ar && !next_reads) {
++                    const int slot = (int) (backend_ctx->async_slot_next++ % backend_ctx->async_slots);
++                    backend_allreduce_success = backend_ctx->comm_allreduce_async(backend_ctx->comm_ctx, nodes.data(), slot);
++                    if (backend_allreduce_success) {
++                        pending_slot[i] = slot;
++                    }
++                } else {
++                    for (size_t p = 0; async_ar && p < i; p++) {
++                        if (pending_slot[p] >= 0) {
++                            backend_ctx->comm_wait(backend_ctx->comm_ctx, pending_slot[p]);
++                            pending_slot[p] = -1;
++                        }
++                    }
++                    backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
++                }
+             }
+ 
+             if (!backend_allreduce_success) {
+@@ -2715,6 +2802,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+             }
+         }
+     }
++    for (size_t p = 0; p < pending_slot.size(); p++) {
++        if (pending_slot[p] >= 0) {
++            backend_ctx->comm_wait(backend_ctx->comm_ctx, pending_slot[p]);
++        }
++    }
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 71685266a..e556b3274 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1392,6 +1392,17 @@ struct ggml_backend_cuda_comm_context {
+     // GGML_CUDA_ALLREDUCE=split: tensors below this size go through ar_pipeline, the rest through NCCL.
+     size_t                      split_bytes = 0;
+ 
++    // Asynchronous all-reduce (used by the meta backend with GGML_META_ASYNC_AR=1): allreduce_tensor_async() runs a
++    // tensor of the NCCL lane on a per-device communication stream, after the work enqueued so far on the compute
++    // stream, and records event `slot`; wait(slot) makes the compute streams wait for it.
++    static constexpr int        ASYNC_SLOTS = 64;
++    bool                        async_ready = false;
++    cudaStream_t                async_stream[GGML_CUDA_MAX_DEVICES] = {};
++    cudaEvent_t                 async_ev_compute[GGML_CUDA_MAX_DEVICES] = {};
++    cudaEvent_t                 async_ev[GGML_CUDA_MAX_DEVICES][ASYNC_SLOTS] = {};
++    void *                      async_buf[GGML_CUDA_MAX_DEVICES] = {};  // BF16 staging; one per device, the stream is in order
++    size_t                      async_buf_size[GGML_CUDA_MAX_DEVICES] = {};
++
+     // Number of ranks in the communicator when each rank is a separate process. Zero unless
+     // comm_init_rank created this context.
+     int                         world_size = 0;
+@@ -1409,6 +1420,18 @@ struct ggml_backend_cuda_comm_context {
+ #endif // GGML_USE_NCCL
+ 
+     ~ggml_backend_cuda_comm_context() {
++        for (size_t i = 0; async_ready && i < dev_ids.size(); ++i) {
++            ggml_cuda_set_device(dev_ids[i]);
++            CUDA_CHECK(cudaStreamSynchronize(async_stream[i]));
++            if (async_buf[i]) {
++                CUDA_CHECK(cudaFree(async_buf[i]));
++            }
++            for (int k = 0; k < ASYNC_SLOTS; ++k) {
++                CUDA_CHECK(cudaEventDestroy(async_ev[i][k]));
++            }
++            CUDA_CHECK(cudaEventDestroy(async_ev_compute[i]));
++            CUDA_CHECK(cudaStreamDestroy(async_stream[i]));
++        }
+ #ifdef GGML_USE_NCCL
+         for (ncclComm_t comm : comms) {
+             NCCL_CHECK(ncclCommDestroy(comm));
+@@ -1589,6 +1612,111 @@ static bool ggml_backend_cuda_comm_try_allreduce_butterfly(
+     return false;
+ }
+ 
++static void ggml_backend_cuda_comm_async_init(ggml_backend_cuda_comm_context * c) {
++    if (c->async_ready) {
++        return;
++    }
++    int prio_lo = 0;
++    int prio_hi = 0;
++    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
++    for (size_t i = 0; i < c->dev_ids.size(); ++i) {
++        ggml_cuda_set_device(c->dev_ids[i]);
++        CUDA_CHECK(cudaStreamCreateWithPriority(&c->async_stream[i], cudaStreamNonBlocking, prio_hi));
++        CUDA_CHECK(cudaEventCreateWithFlags(&c->async_ev_compute[i], cudaEventDisableTiming));
++        for (int k = 0; k < c->ASYNC_SLOTS; ++k) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&c->async_ev[i][k], cudaEventDisableTiming));
++        }
++    }
++    c->async_ready = true;
++}
++
++// Enqueues the all-reduce of `tensors` and records event `slot` after it.  A tensor on the NCCL lane (nccl, or
++// split above its cut) is reduced on the communication streams, after the work enqueued so far on the compute
++// streams, so the compute streams can go on with independent work; anything else runs on the compute streams as
++// usual.  Returns false when the caller has to run its own fallback (as try_allreduce does).
++static bool ggml_backend_cuda_comm_allreduce_tensor_async(void * comm_ctx_v, struct ggml_tensor ** tensors, int slot) {
++    if (comm_ctx_v == nullptr) {
++        return false;
++    }
++    auto * c = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    GGML_ASSERT(slot >= 0 && slot < c->ASYNC_SLOTS);
++    ggml_backend_cuda_comm_async_init(c);
++    const size_t n_backends = c->backends.size();
++    const int64_t ne = ggml_nelements(tensors[0]);
++#ifdef GGML_USE_NCCL
++    const bool nccl_lane = !c->comms.empty() && c->world_size == 0 && tensors[0]->type == GGML_TYPE_F32 &&
++        (c->try_allreduce == ggml_backend_cuda_comm_try_allreduce_nccl ||
++         (c->try_allreduce == ggml_backend_cuda_comm_try_allreduce_split && ggml_nbytes(tensors[0]) >= c->split_bytes));
++    if (nccl_lane && ne > 0) {
++        const bool   use_bf16 = ne >= ggml_backend_cuda_nccl_bf16_min_ne(c->n_ranks());
++        const size_t nbytes   = (size_t) ne * (use_bf16 ? sizeof(nv_bfloat16) : sizeof(float));
++        to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
++        to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
++        void * buf[GGML_CUDA_MAX_DEVICES] = {};
++        for (size_t i = 0; i < n_backends; ++i) {
++            GGML_ASSERT(ggml_nelements(tensors[i]) == ne && ggml_is_contiguously_allocated(tensors[i]));
++            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) c->backends[i]->context;
++            ggml_cuda_set_device(cuda_ctx->device);
++            cudaStream_t s = c->async_stream[i];
++            if (use_bf16 && c->async_buf_size[i] < nbytes) {
++                CUDA_CHECK(cudaStreamSynchronize(s));
++                if (c->async_buf[i]) {
++                    CUDA_CHECK(cudaFree(c->async_buf[i]));
++                }
++                CUDA_CHECK(cudaMalloc(&c->async_buf[i], nbytes));
++                c->async_buf_size[i] = nbytes;
++            }
++            buf[i] = use_bf16 ? c->async_buf[i] : tensors[i]->data;
++            CUDA_CHECK(cudaEventRecord(c->async_ev_compute[i], cuda_ctx->stream()));
++            CUDA_CHECK(cudaStreamWaitEvent(s, c->async_ev_compute[i]));
++            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                CUDA_CHECK(cudaMemsetAsync(buf[i], 0, nbytes, s));
++            } else if (use_bf16) {
++                to_bf16(tensors[i]->data, (nv_bfloat16 *) buf[i], ne, s);
++                CUDA_CHECK(cudaGetLastError());
++            }
++        }
++        NCCL_CHECK(ncclGroupStart());
++        for (size_t i = 0; i < n_backends; ++i) {
++            NCCL_CHECK(ncclAllReduce(buf[i], buf[i], ne, use_bf16 ? ncclBfloat16 : ncclFloat, ncclSum, c->comms[i],
++                                     c->async_stream[i]));
++        }
++        NCCL_CHECK(ncclGroupEnd());
++        for (size_t i = 0; i < n_backends; ++i) {
++            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) c->backends[i]->context;
++            ggml_cuda_set_device(cuda_ctx->device);
++            cudaStream_t s = c->async_stream[i];
++            if (use_bf16) {
++                to_fp32(buf[i], (float *) tensors[i]->data, ne, s);
++                CUDA_CHECK(cudaGetLastError());
++            }
++            CUDA_CHECK(cudaEventRecord(c->async_ev[i][slot], s));
++        }
++        return true;
++    }
++#endif // GGML_USE_NCCL
++    const bool ok = c->try_allreduce(c, tensors);
++    for (size_t i = 0; i < n_backends; ++i) {
++        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) c->backends[i]->context;
++        ggml_cuda_set_device(cuda_ctx->device);
++        CUDA_CHECK(cudaEventRecord(c->async_ev[i][slot], cuda_ctx->stream()));
++    }
++    return ok;
++}
++
++// The compute streams wait for the all-reduce recorded as `slot`.
++static void ggml_backend_cuda_comm_wait(void * comm_ctx_v, int slot) {
++    auto * c = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    if (c == nullptr || !c->async_ready) {
++        return;
++    }
++    for (size_t i = 0; i < c->backends.size(); ++i) {
++        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) c->backends[i]->context;
++        ggml_cuda_set_device(cuda_ctx->device);
++        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), c->async_ev[i][slot]));
++    }
++}
++
+ static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
+     if (comm_ctx_v == nullptr) {
+         return;
+@@ -4941,6 +5069,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+     }
++    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_async") == 0) {
++        return (void *)ggml_backend_cuda_comm_allreduce_tensor_async;
++    }
++    if (strcmp(name, "ggml_backend_comm_wait") == 0) {
++        return (void *)ggml_backend_cuda_comm_wait;
++    }
+ #ifdef GGML_USE_NCCL
+     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
+         return (void *)ggml_backend_cuda_comm_init_rank;

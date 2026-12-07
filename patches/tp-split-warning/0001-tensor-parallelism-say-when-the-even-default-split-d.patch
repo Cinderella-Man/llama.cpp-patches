@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:37:50 +0100
+Subject: [PATCH] tensor parallelism: say when the even default split does not
+ fit a device
+
+-sm tensor gives every device an equal share of each split tensor unless --tensor-split is set (layer split divides by
+free memory instead), and --fit skips tensor mode, so on devices with different amounts of memory the smallest one runs
+out first. Outside report: Qwen3-30B-A3B on an RTX 3060 12 GB + RTX 2070 8 GB (Cinderella-Man/drmshare#1).
+
+- llama: a warning at load when no split is set and free memory differs by more than 10 %, with a split by memory
+  (e.g. --tensor-split 23,6, llama-bench -ts 23/6)
+- ggml meta backend: an error line naming the device before the existing abort when its share cannot be allocated;
+  errors are what llama-bench shows without -v
+
+Tested on two RTX 3090s, one with 17.5 GiB held by another process (5.6 GiB free), Qwen3.8-27B Q4_K_M: the warning
+(both device paths) and the error line appear, the suggested -ts 23/6 runs; no warning with equal free memory or with
+layer split.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend-meta.cpp |  6 +++++
+ src/llama.cpp                  | 40 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index fa74ee383..f5d76ce08 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1984,6 +1984,12 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
+                 t->buffer = meta_buf_ctx->bufs[i].get();
+             }
+         }
++        if (!meta_buf_ctx->bufs[i]) {
++            // logged as an error so that tools which show only errors (llama-bench without -v) print it before the abort;
++            // the usual cause is the even default split on devices with different amounts of free memory
++            GGML_LOG_ERROR("%s: failed to allocate the share of %s for tensor parallelism; on devices with different "
++                "amounts of memory, split by memory with --tensor-split (-ts)\n", __func__, ggml_backend_buft_name(simple_buft));
++        }
+         GGML_ASSERT(meta_buf_ctx->bufs[i]);
+         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
+     }
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7dc4..3e16cdcee 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -19,6 +19,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cinttypes>
++#include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -154,6 +155,43 @@ int64_t llama_time_us(void) {
+     return ggml_time_us();
+ }
+ 
++// tensor parallelism gives every device an equal share of each split tensor unless a split is set (layer split divides
++// by free memory instead), so on devices with different amounts of free memory the smallest one runs out first
++static void llama_warn_even_tensor_split(const llama_model_params & params, const ggml_backend_dev_t * devs, size_t n_devs) {
++    if (n_devs < 2) {
++        return;
++    }
++    if (params.tensor_split != nullptr) {
++        for (size_t i = 0; i < std::min(n_devs, llama_max_devices()); ++i) {
++            if (params.tensor_split[i] != 0.0f) {
++                return; // the user set a split
++            }
++        }
++    }
++    std::vector<size_t> free_mem(n_devs, 0);
++    for (size_t i = 0; i < n_devs; ++i) {
++        size_t total = 0;
++        ggml_backend_dev_memory(devs[i], &free_mem[i], &total);
++    }
++    const size_t free_min = *std::min_element(free_mem.begin(), free_mem.end());
++    const size_t free_max = *std::max_element(free_mem.begin(), free_mem.end());
++    if (free_min == 0 || free_min >= 0.9 * free_max) {
++        return; // not reported, or close enough to even
++    }
++    constexpr double GiB = 1024.0*1024.0*1024.0;
++    std::string have;
++    std::string split;
++    for (size_t i = 0; i < n_devs; ++i) {
++        have  += format("%s%s %.1f GiB", i ? ", " : "", ggml_backend_dev_name(devs[i]), free_mem[i]/GiB);
++        split += format("%s%.0f", i ? "," : "", std::max(1.0, std::round(free_mem[i]/GiB)));
++    }
++    std::string split_bench = split;
++    std::replace(split_bench.begin(), split_bench.end(), ',', '/');
++    LLAMA_LOG_WARN("%s: -sm tensor gives every device an equal share of each layer unless --tensor-split is set, "
++        "but free memory differs (%s); if a device runs out of memory, split by memory: "
++        "--tensor-split %s (llama-bench: -ts %s)\n", __func__, have.c_str(), split.c_str(), split_bench.c_str());
++}
++
+ // returns true on success
+ static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
+     // create list of devices to use with this model
+@@ -171,6 +209,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+             for (size_t i = 0; i < n_devs; ++i) {
+                 LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
+             }
++            llama_warn_even_tensor_split(params, params.devices, n_devs);
+             model->get_split_state_ud.n_devices = n_devs;
+             model->get_split_state_ud.model = model;
+             model->devices.push_back({
+@@ -210,6 +249,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+             for (size_t i = 0; i < devs.size(); ++i) {
+                 LLAMA_LOG_INFO("%s: - device %zu: %s (%s)\n", __func__, i, ggml_backend_dev_name(devs[i]), ggml_backend_dev_description(devs[i]));
+             }
++            llama_warn_even_tensor_split(params, devs.data(), devs.size());
+ 
+             GGML_ASSERT(!devs.empty());
+             model->get_split_state_ud.n_devices = devs.size();

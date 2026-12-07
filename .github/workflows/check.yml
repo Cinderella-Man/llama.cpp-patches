@@ -1,0 +1,164 @@
+name: Daily check against llama.cpp master
+
+# Every day: does each patch still apply to llama.cpp's newest master (alone, with what it needs, and all together),
+# does the result build for the CPU and Vulkan, and do llama.cpp's own tests pass on a software Vulkan driver?
+# Once a week (and on demand) also the CUDA build. A failed scheduled run opens an issue, a passing one closes it.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'   # daily
+    - cron: '47 6 * * 1'   # Mondays: the CUDA build too
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    outputs:
+      llama: ${{ steps.clone.outputs.llama }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: patches
+
+      - name: Clone llama.cpp master
+        id: clone
+        run: |
+          git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp llama.cpp
+          echo "llama=$(git -C llama.cpp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git -C llama.cpp log -1 --format='llama.cpp master: %h %cs %s'
+
+      - name: Apply each patch alone, then all together
+        run: |
+          cd llama.cpp
+          master=$(git rev-parse HEAD)
+          export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost
+          names=$(grep -v -e '^#' -e '^$' ../patches/series)
+          fail=0
+          {
+            echo "### Against llama.cpp $(git log -1 --format='%h (%cs)' "$master")"
+            echo
+            echo "| patch | applies |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for p in $names --all; do
+            git reset -q --hard "$master"
+            if out=$(../patches/apply.sh "$p" 2>&1); then r=yes; else r="**no**"; fail=1; echo "$out"; fi
+            echo "| ${p/--all/all together} | $r |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $fail
+
+  vulkan:
+    needs: apply
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: patches
+
+      - name: llama.cpp with every patch
+        run: |
+          git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp llama.cpp
+          git -C llama.cpp checkout -q ${{ needs.apply.outputs.llama }}
+          GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/apply.sh -C llama.cpp --all
+
+      # As llama.cpp's own Vulkan job (build-vulkan.yml, ubuntu-llvmpipe).
+      - name: Dependencies
+        run: |
+          sudo add-apt-repository -y ppa:kisak/kisak-mesa
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential mesa-vulkan-drivers libxcb-xinput0 libxcb-xinerama0 libxcb-cursor-dev libssl-dev
+
+      - name: Vulkan SDK
+        run: |
+          version=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt)
+          mkdir vulkan_sdk
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/$version/linux/vulkan_sdk.tar.xz" | tar -xJ -C vulkan_sdk --strip-components=1
+
+      - name: Build
+        run: |
+          source vulkan_sdk/setup-env.sh
+          cd llama.cpp
+          cmake -B build -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Test
+        run: |
+          source vulkan_sdk/setup-env.sh
+          cd llama.cpp/build
+          export GGML_VK_VISIBLE_DEVICES=0
+          export GGML_VK_DISABLE_F16=1
+          export GGML_VK_DISABLE_COOPMAT=1
+          ctest -L main -E "test-llama-context" --output-on-failure --timeout 900
+
+  cuda:
+    needs: apply
+    if: github.event_name != 'schedule' || github.event.schedule == '47 6 * * 1'
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.6.2-devel-ubuntu24.04
+    steps:
+      - name: Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y cmake build-essential ninja-build git libssl-dev
+
+      - uses: actions/checkout@v6
+        with:
+          path: patches
+
+      - name: llama.cpp with every patch
+        run: |
+          git config --global --add safe.directory '*'
+          git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp llama.cpp
+          git -C llama.cpp checkout -q ${{ needs.apply.outputs.llama }}
+          GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/apply.sh -C llama.cpp --all
+
+      # As llama.cpp's own CUDA job (build-cuda-ubuntu.yml); one architecture (RTX 30) to keep it short.
+      - name: Build
+        run: |
+          cd llama.cpp
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3
+          cmake --build build
+
+  report:
+    needs: [apply, vulkan, cuda]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULTS: ${{ needs.apply.result }} ${{ needs.vulkan.result }} ${{ needs.cuda.result }}
+          LLAMA: ${{ needs.apply.outputs.llama }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Patches fail against llama.cpp master"
+          issue=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*)
+              body="Against llama.cpp ggml-org/llama.cpp@$LLAMA (apply, vulkan, cuda: $RESULTS). Run: $RUN"
+              if [ -n "$issue" ]; then gh issue comment "$issue" --body "$body"
+              else gh issue create --title "$title" --body "$body"; fi ;;
+            *)
+              [ -z "$issue" ] || gh issue close "$issue" --comment "Passes again against ggml-org/llama.cpp@$LLAMA. Run: $RUN" ;;
+          esac

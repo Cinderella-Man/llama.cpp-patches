@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:01:42 +0100
+Subject: [PATCH 3/7] cuda: q8 all-reduce: flags ordered as NCCL's P2P protocol
+ orders them
+
+The last-block step fenced in every thread before the block barrier and not
+after it, then counted with a relaxed atomic, which does not order the other
+threads' remote writes before the flag: a receiving device could read its
+staging before the data had landed (found with the same kernel in the NCCL
+fork: wrong sums on the first call at a new size). Now the block barrier, then
+thread 0 fences at system scope before its atomic, and the last block's thread
+0 fences again after its atomic before raising the flag.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce-q8.cu | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce-q8.cu b/ggml/src/ggml-cuda/allreduce-q8.cu
+index 2da1dd11d..d7d34f875 100644
+--- a/ggml/src/ggml-cuda/allreduce-q8.cu
++++ b/ggml/src/ggml-cuda/allreduce-q8.cu
+@@ -89,19 +89,24 @@ static __device__ __forceinline__ void q8_decode(const int8_t * q, const __half
+     v[3] = c.w * s;
+ }
+ 
+-// The last block of a grid (after every block's writes and a system fence) runs `last`.
++// The last block of a grid runs `last`. Ordering as NCCL's own P2P protocol does it, extended across blocks: the
++// block barrier after every thread's writes, then thread 0 fences at system scope (cumulative over the block's
++// writes) before its atomic, and the last block's thread 0 fences again after its atomic before `last` raises a flag.
++// (The first version fenced in every thread before the barrier and not after: a rank could read its staging before
++// the data had landed.)
+ template <typename F>
+ static __device__ __forceinline__ void q8_last_block(unsigned * counter, F last) {
+-    __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) {
++        __threadfence_system();
+         const unsigned prev = atomicAdd(counter, 1u);
+         if (prev == gridDim.x - 1) {
+-            *counter = 0;
+             __threadfence_system();
++            *counter = 0;
+             last();
+         }
+     }
++    __syncthreads();
+ }
+ 
+ static __global__ void __launch_bounds__(Q8_NT) q8_push(const float * x, q8_peers P, int me, int n, int64_t nu,

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:13:21 +0100
+Subject: [PATCH] vulkan: release the devices in an early exit handler
+
+ggml-vulkan never destroys its Vulkan devices: each device's buffer type
+context holds a reference back to the device, so the device outlives
+everything, and the globals of libggml-vulkan (loaded before the Vulkan
+driver) are torn down only after the driver's own exit handlers.
+
+NVIDIA's 615 driver registers an exit handler (libEGL_nvidia.so.0) that
+dlclose()s its libraries while its shader-compile worker
+(libnvidia-glvkspirv) may still be running; llama-bench then segfaulted at
+exit, after printing its results: 3 of 4 runs of tensor-parallel llama-bench
+with a cold shader cache on an RTX 2060 + RTX 3060 (never on 580 or 595, never
+with a warm cache).
+
+Register an atexit() handler once the first device exists, so after the
+driver is loaded and before its handler runs (exit handlers run in reverse
+order): wait for each device, drop the buffer type's and staging buffer's
+references back to it, and release it, so ~vk_device_struct destroys the
+pipelines and the device while the driver is still loaded. Same test: 0 of 4,
+same speed. GGML_VK_EXIT_DEBUG=1 prints each device released and its
+remaining reference count (1).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 32 ++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 38c861b6e..e12f1169c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4908,6 +4908,32 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
+ 
+ static void ggml_vk_device_start_keepalive(vk_device& device);
+ 
++// Runs before the driver's own exit handler (see the registration in ggml_vk_get_device).
++static void ggml_vk_release_devices_at_exit() {
++    for (auto & dev : vk_instance.devices) {
++        if (dev) {
++            try {
++                dev->device.waitIdle();
++            } catch (...) {
++            }
++            // The device's own buffer type and its staging and IQ grid buffers hold references back to it, so it
++            // would never be destroyed; drop them, so that the reset below runs ~vk_device_struct (pipelines, then
++            // the device).
++            if (dev->buffer_type.context) {
++                ((ggml_backend_vk_buffer_type_context *) dev->buffer_type.context)->device.reset();
++            }
++            dev->sync_staging.reset();
++            dev->iq_grid_buf.reset();
++        }
++    }
++    for (auto & dev : vk_instance.devices) {
++        if (dev && getenv("GGML_VK_EXIT_DEBUG")) {
++            fprintf(stderr, "ggml_vulkan: releasing device %s at exit (use_count %ld)\n", dev->name.c_str(), (long) dev.use_count());
++        }
++        dev.reset();
++    }
++}
++
+ vk_device ggml_vk_get_device(size_t idx) {
+     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
+ 
+@@ -5988,6 +6014,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+         // publish the device only when it is fully built
+         vk_instance.devices[idx] = device;
+ 
++        // Exit handlers run in reverse order of registration. This one is registered after the Vulkan driver is
++        // loaded, so it runs before the driver's own handler, which unloads the driver's libraries (NVIDIA 615: its
++        // shader-compile worker could still be running then and crashed the process at exit).
++        static std::once_flag exit_once;
++        std::call_once(exit_once, [] { std::atexit(ggml_vk_release_devices_at_exit); });
++
+         return device;
+     }
+ 

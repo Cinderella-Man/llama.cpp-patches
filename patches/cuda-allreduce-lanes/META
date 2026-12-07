@@ -1,0 +1,5 @@
+summary="CUDA -sm tensor: small sums through the internal all-reduce, large ones through NCCL"
+backend="cuda"
+status="stable"
+depends=""
+switches="GGML_CUDA_ALLREDUCE=split GGML_CUDA_ALLREDUCE_SPLIT=<bytes> GGML_CUDA_NCCL_BF16_MIN_NE=<elements>"

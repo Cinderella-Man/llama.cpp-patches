@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:33:33 +0100
+Subject: [PATCH 3/3] vulkan: P2P all-reduce: check nvidia-drm's
+ peer_vidmem_dmabuf before turning it on
+
+NVIDIA's own nvidia-drm exports no video memory to other devices. With an AMD peer (Radeon RX 470 + RTX 3080, closed
+580 with the stock nvidia-drm) the AMD card's import of the NVIDIA buffer still succeeds, and its first submission
+fails ("radv/amdgpu: Not enough memory for command submission.", then device lost on the AMD card): llama.cpp aborts
+at the first token instead of falling back. So when an NVIDIA device takes part, GGML_VK_ALLREDUCE_P2P=1 now reads
+/sys/module/nvidia_drm/parameters/peer_vidmem_dmabuf (VRAMShare's nvidia-drm option) and stays on host memory with
+a warning unless it is Y. GGML_VK_ALLREDUCE_P2P=force skips the check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp | 33 ++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 6e13b9076..ce376cf2d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -1,5 +1,8 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <cstdio>
++#include <cstring>
++
+ #if !defined(_WIN32)
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -351,6 +354,23 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
+     ggml_vk_comm_barrier_from_host(c);
+ }
+ 
++// NVIDIA's own nvidia-drm exports no video memory to other devices; VRAMShare's nvidia-drm does with
++// peer_vidmem_dmabuf=1. Without it an AMD peer's import still succeeds and its first submission loses the device, so
++// the P2P all-reduce stays off unless the option is set (GGML_VK_ALLREDUCE_P2P=force skips this check).
++static bool ggml_vk_comm_nvidia_exports_vidmem() {
++#if defined(__linux__)
++    FILE * f = fopen("/sys/module/nvidia_drm/parameters/peer_vidmem_dmabuf", "r");
++    if (f == nullptr) {
++        return false;
++    }
++    const int c = fgetc(f);
++    fclose(f);
++    return c == 'Y' || c == '1';
++#else
++    return true;
++#endif
++}
++
+ static bool ggml_vk_comm_sfd_supported(vk_comm_device & d) {
+     const vk_device & dev = d.ctx->device;
+     const bool mesa = dev->driver_id == vk::DriverId::eMesaRadv ||
+@@ -544,10 +564,17 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
+     if (std::all_of(comm->devs.begin(), comm->devs.end(), ggml_vk_comm_sfd_supported)) {
+         comm->mode = vk_comm_sync::sync_fd;
+     }
+-    if (getenv("GGML_VK_ALLREDUCE_P2P") != nullptr &&
++    const char * p2p_env = getenv("GGML_VK_ALLREDUCE_P2P");
++    if (p2p_env != nullptr &&
+         std::all_of(comm->devs.begin(), comm->devs.end(), [](const vk_comm_device & d) { return d.ctx->device->external_memory_dmabuf; })) {
+-        comm->p2p = true;
+-        GGML_LOG_INFO("ggml_vulkan: all-reduce writes straight into peer VRAM (dma-buf P2P)\n");
++        const bool nvidia = std::any_of(comm->devs.begin(), comm->devs.end(),
++            [](const vk_comm_device & d) { return d.ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA; });
++        if (nvidia && strcmp(p2p_env, "force") != 0 && !ggml_vk_comm_nvidia_exports_vidmem()) {
++            GGML_LOG_WARN("ggml_vulkan: P2P all-reduce needs nvidia-drm with peer_vidmem_dmabuf=1 (VRAMShare), using host memory\n");
++        } else {
++            comm->p2p = true;
++            GGML_LOG_INFO("ggml_vulkan: all-reduce writes straight into peer VRAM (dma-buf P2P)\n");
++        }
+     }
+ 
+     if (const char * spin = getenv("GGML_VK_ALLREDUCE_SPIN_US")) {

@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:27:29 +0100
+Subject: [PATCH 2/3] qwen35: token chunks for tensor parallelism, so
+ all-reduces overlap compute
+
+With -sm tensor every layer computes, then waits for two all-reduces whose
+results the next step reads. On two GPUs without a fast link (here a Tesla
+V100 on PCIe 3.0 x4 and an RTX 3090, through host memory) those all-reduces
+are about half of the prompt time.
+
+Build each layer's output projection and FFN in token chunks, ordered so
+that chunk c+1 does not read chunk c's results: all projections first, then
+the chunks' residual, norm and FFN, then the residual adds and a concat.
+Every chunk ends in its own PARTIAL node, so with the meta backend's
+asynchronous all-reduce (GGML_META_ASYNC_AR=1) the all-reduce of one chunk
+runs while the next chunk computes. The attention cores still need whole
+batches, so the first projection chunk's and the last FFN chunk's
+all-reduces stay exposed.
+
+Default: 2 chunks when the model runs tensor-parallel, the asynchronous
+all-reduce is on and each chunk gets at least 512 tokens (batches of 1024+
+tokens, -ub 1024 or more); LLAMA_TP_CHUNKS=k forces k chunks (0: none).
+Smaller chunks cost more than the overlap wins on this pair: every chunk
+reads the weights again, and a 128-token matmul runs at 42 % of the speed
+of a 512-token one.
+
+Qwen3.8-27B Q8_0, Tesla V100 + RTX 3090, split all-reduce lanes, llama-bench
+pp2048 (t/s, two rounds):
+
+  ub 512                          727 / 731
+  ub 1024                         776 / 775
+  ub 1024, 2 chunks, async        843 / 850   (+9 %)
+  ub 2048                         817 / 811
+  ub 2048, 2 chunks, async        896 / 896   (+10 %, +23 % over ub 512)
+  ub 2048, 4 chunks, async        880 / 881
+
+Generation unchanged (34.8-35.0). Perplexity (8 x 512): identical chunks
+with the asynchronous and the synchronous all-reduce; chunked against
+unchunked differs only by the matmuls' rounding at other batch sizes
+(5.9958 against 5.9981 at ub 1024, +/- 0.33).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/models.h   |  6 ++--
+ src/models/qwen35.cpp | 77 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f2113..cca03b617 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2986,12 +2986,14 @@ struct llama_model_qwen35 : public llama_model_base {
+         llm_graph_input_attn_kv * inp_attn,
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+-                            int   il);
++                            int   il,
++                           bool   out_proj = true); // false: return the output projection's input (LLAMA_TP_CHUNKS)
+ 
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+                     ggml_tensor * cur,
+-                            int   il);
++                            int   il,
++                           bool   out_proj = true);
+ 
+         ggml_tensor * build_layer_ffn(
+                     ggml_tensor * cur,
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c01e9fca1..00ab1734e 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -170,6 +170,29 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
++    // Tensor parallelism: each layer's output projection and FFN in token chunks, ordered so that chunk c+1 does not
++    // read chunk c's results; with the meta backend's asynchronous all-reduce (GGML_META_ASYNC_AR=1) the all-reduce of
++    // one chunk then runs while the next chunk computes. LLAMA_TP_CHUNKS=k forces k chunks (0: none; chunks of at
++    // least LLAMA_TP_CHUNK_MIN tokens, default 64); unset, 2 chunks when the asynchronous all-reduce is on and each
++    // chunk gets at least 512 tokens: smaller chunks cost more than the overlap wins (every chunk reads the weights
++    // again). Not in the last layer (it may crop to the outputs).
++    int n_chunks = 1;
++    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++        const char * e_k     = getenv("LLAMA_TP_CHUNKS");
++        const char * e_min   = getenv("LLAMA_TP_CHUNK_MIN");
++        const char * e_async = getenv("GGML_META_ASYNC_AR");
++        if (e_k != nullptr) {
++            const int k        = atoi(e_k);
++            const int min_rows = e_min ? atoi(e_min) : 64;
++            if (k > 1 && n_tokens >= (int64_t) k * min_rows) {
++                n_chunks = k;
++            }
++        } else if (e_async != nullptr && atoi(e_async) != 0 && n_tokens >= 2 * 512) {
++            n_chunks = 2;
++        }
++    }
++    const int64_t chunk_rows = ((n_tokens + n_chunks - 1) / n_chunks + 31) / 32 * 32;
++
+     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+     for (int il = 0; il < n_layer; ++il) {
+         res->t_layer_inp[il] = inpL;
+@@ -181,6 +204,48 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
++        if (n_chunks > 1 && il < n_layer - 1) {
++            const bool recr = hparams.is_recr(il);
++            ggml_tensor * core = recr ? build_layer_attn_linear(inp->get_recr(), cur, il, /*out_proj =*/ false)
++                                      : build_layer_attn(inp->get_attn(), cur, inp_pos, il, /*out_proj =*/ false);
++            ggml_tensor * wo   = recr ? model.layers[il].ssm_out   : model.layers[il].wo;
++            GGML_ASSERT(ggml_is_contiguous(core) && core->ne[1] == n_tokens && core->ne[2] == 1 && core->ne[3] == 1);
++            GGML_ASSERT(ggml_is_contiguous(inpSA) && inpSA->ne[1] == n_tokens);
++
++            std::vector<ggml_tensor *> proj, resid, ffn;
++            for (int64_t r0 = 0; r0 < n_tokens; r0 += chunk_rows) {
++                const int64_t nr = std::min(chunk_rows, n_tokens - r0);
++                ggml_tensor * x = ggml_view_2d(ctx0, core, core->ne[0], nr, core->nb[1], r0 * core->nb[1]);
++                ggml_tensor * p = build_lora_mm(wo, x);
++                cb(p, "attn_output_chunk", il);
++                ggml_build_forward_expand(gf, p);
++                proj.push_back(p);
++            }
++            for (size_t c = 0; c < proj.size(); c++) {
++                const int64_t r0 = (int64_t) c * chunk_rows;
++                const int64_t nr = proj[c]->ne[1];
++                ggml_tensor * s = ggml_view_2d(ctx0, inpSA, n_embd, nr, inpSA->nb[1], r0 * inpSA->nb[1]);
++                ggml_tensor * r = ggml_add(ctx0, proj[c], s);
++                cb(r, "attn_residual_chunk", il);
++                ggml_tensor * n = build_norm(r, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
++                ggml_tensor * f = build_layer_ffn(n, il);
++                cb(f, "ffn_out_chunk", il);
++                ggml_build_forward_expand(gf, f);
++                resid.push_back(r);
++                ffn.push_back(f);
++            }
++            ggml_tensor * out = nullptr;
++            for (size_t c = 0; c < ffn.size(); c++) {
++                ggml_tensor * o = ggml_add(ctx0, ffn[c], resid[c]);
++                out = out ? ggml_concat(ctx0, out, o, 1) : o;
++            }
++            cb(out, "post_ffn", il);
++            cur = build_cvec(out, il);
++            cb(cur, "l_out", il);
++            inpL = cur;
++            continue;
++        }
++
+         // Determine layer type and build appropriate attention mechanism
+         if (hparams.is_recr(il)) {
+             // Linear attention layer (gated delta net)
+@@ -298,7 +363,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+         llm_graph_input_attn_kv * inp,
+         ggml_tensor *             cur,
+         ggml_tensor *             inp_pos,
+-        int                       il) {
++        int                       il,
++        bool                      out_proj) {
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+ 
+@@ -358,6 +424,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+ 
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
+     cb(cur, "attn_gated", il);
++    if (!out_proj) {
++        return cur;
++    }
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);
+     cb(cur, "attn_output", il);
+@@ -368,7 +437,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        cur,
+-        int                  il) {
++        int                  il,
++        bool                 out_proj) {
+     const auto * mctx_cur = inp->mctx;
+ 
+     const int64_t d_inner      = hparams.ssm_d_inner;
+@@ -494,6 +564,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
+     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+     cb(final_output, "final_output", il);
++    if (!out_proj) {
++        return final_output;
++    }
+ 
+     // Output projection
+     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
