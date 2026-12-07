@@ -3,7 +3,8 @@
 [![Daily check against llama.cpp master](https://github.com/Cinderella-Man/llama.cpp-patches/actions/workflows/check.yml/badge.svg)](https://github.com/Cinderella-Man/llama.cpp-patches/actions/workflows/check.yml)
 
 **What you get:** a faster llama.cpp, built from the newest llama.cpp code. Up to 25 % faster generation for i-quant
-models on Vulkan, and faster prompts when one model is split across two or more cards (`-sm tensor`).
+models on Vulkan, faster prompts when one model is split across two or more cards (`-sm tensor`), and a slower second
+card that speeds up generation without slowing prompts.
 
 **Who it is for:** you build llama.cpp yourself, with Vulkan or CUDA, on Linux.
 
@@ -24,7 +25,7 @@ the badge above is green when every patch still applies, builds, and passes llam
 | [tp-async-allreduce](patches/tp-async-allreduce) | CUDA, `-sm tensor` on two cards: the cards exchange results while they compute (Qwen3.5 / 3.8 models) | Tesla V100 + RTX 3090: prompts +9 %; two RTX 3090s: +1 to 5 % | stable |
 | [tp-split-warning](patches/tp-split-warning) | `-sm tensor`: a warning, with a split that fits, when your cards have different free memory | two RTX 3090s, one partly in use: the suggested split runs | stable |
 | [cuda-allreduce-q8](patches/cuda-allreduce-q8) | CUDA, `-sm tensor` with CUDA P2P: prompt sums sent as 8-bit numbers | three RTX 3090s: prompts +24 %; two: +13 % | experimental |
-| [sched-offload-peer](patches/sched-offload-peer) | Layer split with a small second card: its share of each prompt runs on the fast card | RTX 3080 + Radeon RX 470: prompts 118 → 309 tokens/s, generation 6 % slower | experimental |
+| [sched-offload-peer](patches/sched-offload-peer) | Layer split with a slower second card: the fast card does the prompt work, so the second card speeds up generation without slowing prompts | RTX 3080 + Radeon RX 470: prompts 197 → 520 tokens/s (RTX 3080 alone: 433), generation unchanged | experimental |
 
 "Experimental" means newer, measured on one machine, with known limits; each patch's page says what was tested. Every patch changes nothing until you use what it is for (Vulkan, `-sm tensor`, layer split, or a setting).
 Some need others; `apply.sh` adds those for you:

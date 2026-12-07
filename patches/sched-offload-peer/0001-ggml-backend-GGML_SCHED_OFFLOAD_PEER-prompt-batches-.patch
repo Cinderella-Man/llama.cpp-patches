@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:36:39 +0100
+Subject: [PATCH] ggml-backend: GGML_SCHED_OFFLOAD_PEER: prompt batches of a
+ slower GPU's layers run on the fast GPU (experiment)
+
+The scheduler offloads an op whose weights sit in host memory (CPU layers) to a higher-priority GPU when the batch is
+large (op offload: the weights are copied over per batch). With GGML_SCHED_OFFLOAD_PEER set, weights on a
+lower-priority GPU are treated the same way: a small card holding a model's overflow layers keeps computing single
+tokens itself (generation reads its weights from its own memory), while prompt batches run on the faster card listed
+first (-dev fast,slow). Off by default; with the variable unset nothing changes.
+
+With the variable set:
+- only graphs whose matmuls on the slower card are large enough to offload use it (prompt batches): some small ops
+  report a large batch for one token (a per-head norm, ne[1] = heads) and sent every generated token back and forth;
+- the output layer stays where it is: its matmul has many rows only in the worst-case plan, where its weight and
+  logits (~1 GB + 2 GB for a 248K vocabulary at 2048 tokens) would land on the fast card;
+- one copy per split input (no pipeline parallelism, which kept every offloaded weight n_copies times; prompts run on
+  the fast card, so there is nothing to overlap);
+- a write into the slower card's own KV cache or recurrent state does not pull the following ops to that card in the
+  scheduler's expansion;
+- llama.cpp does not pin `norm` / `l_last` to the slower card's device for batches of 32+ tokens (the pin kept each
+  layer's norms there while its matmuls moved, so activations crossed ~5 times a layer).
+
+RTX 3080 12 GB (PCIe 3.0 x4 chipset slot) + Radeon RX 470 4 GB, Qwen3.8-27B UD-IQ4_XS (13.4 GiB, more than the 3080
+holds), CUDA + Vulkan, layer split -dev CUDA0,Vulkan0 -ts 4,1, llama-bench, t/s:
+
+  setup                               pp2048 (-ub 2048)   pp512 (-ub 512)   tg128
+  RTX 3080 alone (55 layers, CPU)     (compute buffer OOM)       433         10.9
+  both cards                                 197                 203         24.6
+  both cards, GGML_SCHED_OFFLOAD_PEER=1   518-523                204         24.6
+
+After a 30,720-token prompt (q8_0 cache, flash attention), a 2048-token prompt: 106 t/s without, 441 with
+(the RTX 3080 alone: 319 after 32,512). Perplexity in 2048-token chunks (79): 4.2713 without, 4.2714 with (+/- 0.032),
+6.7 s a chunk against 12.5. Vulkan only (-dev Vulkan1,Vulkan0): pp2048 447.
+
+Limits: needs batches of 2048 (-b 2048 -ub 2048); at 512 it breaks even, since the weights are copied per batch.
+The copy goes through host memory (ggml_backend_tensor_copy's fallback), about 1.2 GB/s here, most of a batch's time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend.cpp | 56 ++++++++++++++++++++++++++++++++++++---
+ src/llama-context.cpp     |  5 +++-
+ 2 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 91b63bc95..6d8f2fc9d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1253,6 +1253,7 @@ struct ggml_backend_sched {
+     size_t context_buffer_size;
+ 
+     bool op_offload;
++    bool peer_large_batch; // GGML_SCHED_OFFLOAD_PEER: the current graph has a matmul large enough to offload
+ 
+     int debug;
+ 
+@@ -1403,7 +1404,17 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+                 // check if a backend with higher prio wants to offload the op
+-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
++                const bool host_weights = src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer);
++                // experiment, GGML_SCHED_OFFLOAD_PEER=1: weights on a lower-priority GPU (a small card holding a
++                // model's overflow layers) are offloaded like weights in host memory: large batches (prompts) run
++                // on the faster card listed first, single tokens stay on the card that holds the weights
++                static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr;
++                // the output layer stays: its matmul has many rows only in the worst-case plan (one per token), where
++                // its weight and logits (~1 GB + 2 GB for a 248K vocabulary at 2048 tokens) would land on the fast card
++                const bool peer_weights = peer_offload && sched->peer_large_batch &&
++                                          src_backend_id > 0 && src_backend_id < sched->n_backends - 1 &&
++                                          strcmp(src->name, "output.weight") != 0;
++                if (sched->op_offload && (host_weights || peer_weights)) {
+                     for (int b = 0; b < src_backend_id; b++) {
+                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                             SET_CAUSE(tensor, "1.off");
+@@ -1498,6 +1509,18 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
+     }
+ }
+ 
++// GGML_SCHED_OFFLOAD_PEER: a write into a pre-allocated buffer of a lower-priority GPU (a slower card's KV cache or
++// recurrent state) must run there, but should not pull the ops after it to that card in the expansion below:
++// they belong with the offloaded ops on the fast card
++static bool ggml_backend_sched_peer_store(ggml_backend_sched_t sched, const struct ggml_tensor * node, int backend_id) {
++    static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr;
++    if (!peer_offload || !sched->op_offload || backend_id <= 0 || backend_id >= sched->n_backends - 1) {
++        return false;
++    }
++    const struct ggml_tensor * dst = node->view_src ? node->view_src : node;
++    return dst->buffer != NULL && dst->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++}
++
+ // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     // reset splits
+@@ -1520,6 +1543,28 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+     graph->uid = ggml_graph_next_uid();
+ 
++    // GGML_SCHED_OFFLOAD_PEER: offload a slower card's ops only in graphs whose matmuls on that card are large enough to
++    // offload (prompt batches). Some small ops report a large batch even for one token (a per-head norm: its ne[1] is
++    // the number of heads), and moving them sent every generated token back and forth between the cards.
++    sched->peer_large_batch = false;
++    if (sched->op_offload && getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr) {
++        for (int i = 0; i < graph->n_nodes && !sched->peer_large_batch; i++) {
++            const struct ggml_tensor * node = graph->nodes[i];
++            const struct ggml_tensor * w    = node->src[0];
++            if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) || w == NULL || w->buffer == NULL ||
++                w->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++                continue;
++            }
++            const int w_backend_id = ggml_backend_sched_backend_from_buffer(sched, w, node);
++            for (int b = 0; b < w_backend_id && w_backend_id < sched->n_backends - 1; b++) {
++                if (ggml_backend_supports_op(sched->backends[b], node) && ggml_backend_offload_op(sched->backends[b], node)) {
++                    sched->peer_large_batch = true;
++                    break;
++                }
++            }
++        }
++    }
++
+     // pass 1: assign backends to ops with pre-allocated inputs
+     for (int i = 0; i < graph->n_leafs; i++) {
+         struct ggml_tensor * leaf = graph->leafs[i];
+@@ -1575,7 +1620,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 if (*node_backend_id == sched->n_backends - 1) {
+                     // skip cpu (lowest prio backend)
+                     cur_backend_id = -1;
+-                } else {
++                } else if (!ggml_backend_sched_peer_store(sched, node, *node_backend_id)) {
+                     cur_backend_id = *node_backend_id;
+                 }
+             } else if (cur_backend_id != -1) {
+@@ -1596,7 +1641,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 if (*node_backend_id == sched->n_backends - 1) {
+                     // skip cpu (lowest prio backend)
+                     cur_backend_id = -1;
+-                } else {
++                } else if (!ggml_backend_sched_peer_store(sched, node, *node_backend_id)) {
+                     cur_backend_id = *node_backend_id;
+                 }
+             } else if (cur_backend_id != -1) {
+@@ -2415,6 +2460,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+ 
+     sched->n_backends = n_backends;
+     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
++    // GGML_SCHED_OFFLOAD_PEER: prompts run on the fast card, so pipeline parallelism has nothing to overlap, and its
++    // copies of every split input (offloaded weights included) would be kept n_copies times
++    if (getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr) {
++        sched->n_copies = 1;
++    }
+ 
+     // initialize hash table
+     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e4436..bf0434152 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3295,7 +3295,10 @@ llm_graph_cb llama_context::graph_get_cb() const {
+         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
+         // FIXME: fix in ggml_backend_sched
+         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
+-        if (ubatch.n_tokens < 32 || full_offload) {
++        // GGML_SCHED_OFFLOAD_PEER: large batches of a slower card's layers run on the fast card; pinning their norms to
++        // the slower card would send every layer's activations back and forth
++        static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr;
++        if (ubatch.n_tokens < 32 || (full_offload && !peer_offload)) {
+             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
+                 const auto & dev_layer = model.dev_layer(il);
+                 for (const auto & backend : backends) {
