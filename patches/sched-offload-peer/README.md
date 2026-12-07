@@ -2,8 +2,8 @@
 
 **What you get:** when a model doesn't fit your main card and a second, slower card holds the rest, prompts no longer
 slow down. The fast card does the prompt work for the second card's layers too, while generation keeps the second
-card's speed advantage. RTX 3080 + Radeon RX 470: prompts 197 → 520 tokens per second, faster than the RTX 3080 alone
-(433). Generation unchanged at 24.6.
+card's speed advantage. RTX 3080 + Radeon RX 470: prompts 197 → 520 tokens per second with generation unchanged at
+24.6. The RTX 3080 alone gets either more prompt speed or more generation speed, not both: 628 / 6.6 or 433 / 10.9.
 
 **For:** layer split (the default `-sm layer`) across a fast card and a slower one that holds the layers that don't
 fit the fast card. Mixed vendors work (CUDA + Vulkan). Any model; measured on Qwen3.8-27B.
@@ -24,7 +24,8 @@ RTX 3080 12 GB (PCIe 3.0 x4 chipset slot) + Radeon RX 470 4 GB, Ryzen 9 3900X, 8
 
 | | prompt, 2,048-token batches | prompt, 512-token batches | generation |
 |---|---|---|---|
-| RTX 3080 alone (the rest on the CPU) | out of memory at this batch size | 433 | 10.9 |
+| RTX 3080 alone, 55 layers (the rest on the CPU), set up for generation | out of memory at this batch size | 433 | 10.9 |
+| RTX 3080 alone, 44 layers, set up for prompts | 628 | | 6.6 |
 | both cards | 197 | 203 | 24.6 |
 | **both cards, `GGML_SCHED_OFFLOAD_PEER=1`** | **518-523** | 204 | **24.6** |
 
@@ -32,7 +33,7 @@ After a 30,720-token conversation, a 2,048-token prompt (q8_0 context cache, fla
 
 | | prompt | generation |
 |---|---|---|
-| RTX 3080 alone (after 32,512 tokens) | 319 | 4.4 |
+| RTX 3080 alone, 50 layers, 512-token batches (after 32,512 tokens) | 319 | 4.4 |
 | both cards | 106 | 17.7 |
 | **both cards, with the patch** | **441** | 18.7 |
 
