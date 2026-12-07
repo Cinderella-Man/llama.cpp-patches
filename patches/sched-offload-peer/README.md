@@ -1,45 +1,68 @@
-# sched-offload-peer: a small second card's share of each prompt runs on the fast card (experimental)
+# sched-offload-peer: a second card for generation, without slower prompts (experimental)
 
-**What you get:** with layer split and a small, slow second card, prompts get much faster: llama.cpp copies that
-card's layers to the fast card for each large batch. RTX 3080 + Radeon RX 470: prompts 118 → 309 tokens per second;
-generation 6 % slower (21.3 → 20.0).
+**What you get:** when a model doesn't fit your main card and a second, slower card holds the rest, prompts no longer
+slow down. The fast card does the prompt work for the second card's layers too, while generation keeps the second
+card's speed advantage. RTX 3080 + Radeon RX 470: prompts 197 → 520 tokens per second, faster than the RTX 3080 alone
+(433). Generation unchanged at 24.6.
 
-**For:** layer split (the default `-sm layer`) across a fast card and a slow one that holds the layers that do not fit
-the fast card. Any backend.
+**For:** layer split (the default `-sm layer`) across a fast card and a slower one that holds the layers that don't
+fit the fast card. Mixed vendors work (CUDA + Vulkan). Any model; measured on Qwen3.8-27B.
 
-**Needs:** nothing else. Off until you set `GGML_SCHED_OFFLOAD_PEER=1`.
+**Needs:** nothing else. Off until you set `GGML_SCHED_OFFLOAD_PEER=1`. Prompt batches of 2,048 tokens
+(`-b 2048 -ub 2048`).
 
-llama.cpp already does this for layers in system RAM ("op offload"). The patch treats a lower-priority card's layers
-the same way.
+Why this helps: generation reads every weight once per token, so each card reading its own layers from its own memory
+is fastest, and a spare card's memory beats system RAM by far (the RX 470 at ~211 GB/s against dual-channel DDR4's
+~43). Prompts are the opposite: they're compute work, where an old card is slow. llama.cpp already moves prompt work
+for layers in system RAM to the GPU ("op offload": the weights are copied over once per batch). This patch does the
+same for a slower card's layers.
 
 ## Measured
 
-RTX 3080 12 GB + Radeon RX 470 4 GB, Vulkan, Qwen3.8-27B UD-Q3_K_XL (12.2 GiB), `-dev Vulkan1,Vulkan0 -ts 10,3
--b 2048 -ub 2048`:
+RTX 3080 12 GB (PCIe 3.0 x4 chipset slot) + Radeon RX 470 4 GB, Ryzen 9 3900X, 8 GB of DDR4. Qwen3.8-27B UD-IQ4_XS
+(13.4 GiB, more than the RTX 3080 holds), CUDA + Vulkan, `-dev CUDA0,Vulkan0 -ts 4,1`, `llama-bench`, tokens/s:
 
-| tokens/s | pp2048 | tg128 |
+| | prompt, 2,048-token batches | prompt, 512-token batches | generation |
+|---|---|---|---|
+| RTX 3080 alone (the rest on the CPU) | out of memory at this batch size | 433 | 10.9 |
+| both cards | 197 | 203 | 24.6 |
+| **both cards, `GGML_SCHED_OFFLOAD_PEER=1`** | **518-523** | 204 | **24.6** |
+
+After a 30,720-token conversation, a 2,048-token prompt (q8_0 context cache, flash attention):
+
+| | prompt | generation |
 |---|---|---|
-| without | 118 | 21.3 |
-| **`GGML_SCHED_OFFLOAD_PEER=1`** | **309** | 20.0 |
+| RTX 3080 alone (after 32,512 tokens) | 319 | 4.4 |
+| both cards | 106 | 17.7 |
+| **both cards, with the patch** | **441** | 18.7 |
 
-Perplexity the same within the error (6.1099 against 6.1029, 24 x 512 tokens).
+Quality: perplexity in 2,048-token chunks (79 chunks) 4.2714 with the patch, 4.2713 without (± 0.032). Both cards on
+Vulkan (`-dev Vulkan1,Vulkan0`) with the patch: prompts 447.
 
 ## Use it
 
 ```bash
-GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 -dev Vulkan1,Vulkan0 -ts 10,3 -ub 2048
+GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
+  -dev CUDA0,Vulkan0 -ts 4,1 -b 2048 -ub 2048
 ```
 
-`-dev` names the fast card first.
+- `-dev` names the fast card first. `build/bin/llama-server --list-devices` shows the names on your machine.
+- `-ts` splits the layers. Give the slower card what doesn't fit the fast one, and leave the fast card about 1 GB free
+  for its working memory.
+- `-b 2048 -ub 2048`: the weights are copied once per batch, so bigger batches pay. At 512 the patch breaks even.
 
 ## Limits
 
-- Experimental: one pair, one model.
-- With a 32K context (`-c 32768`) llama.cpp planned a 19-25 GB buffer on the fast card and failed to allocate it. Not
-  fixed: use a shorter context.
-- Copies between cards go through system RAM on Vulkan, so a slow slot limits the gain.
+- Experimental: one machine, one model family.
+- The weights of the slower card's layers are copied through system RAM for every prompt batch (about 2.7 GB per
+  batch here, at about 1.2 GB/s). That copy is most of a batch's time; a faster slot for the fast card shortens it.
+- Pipeline parallelism is off while the variable is set (prompts run on one card, so it has nothing to overlap).
+- If you applied an earlier version of this patch, apply on a fresh branch (`apply.sh --branch patched ...` from
+  master): the old commit has another title, so `apply.sh` can't tell it is already there.
 
 ## What it changes
 
-`ggml-backend.cpp`: the scheduler's op offload also takes weights on a lower-priority card when the variable is set.
-One commit.
+`ggml-backend.cpp`: the scheduler's op offload also takes weights on a lower-priority card, for graphs whose matmuls
+are large enough to offload (prompt batches). The output layer stays put, each copied input is kept once, and a write
+into the slower card's own cache doesn't pull the next ops back to it. `src/llama-context.cpp`: llama.cpp doesn't pin a
+layer's norms to the slower card for batches of 32+ tokens. One commit.
