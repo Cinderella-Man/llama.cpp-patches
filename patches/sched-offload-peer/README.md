@@ -2,8 +2,8 @@
 
 **What you get:** when a model doesn't fit your main card and a second, slower card holds the rest, prompts no longer
 slow down. The fast card does the prompt work for the second card's layers too, while generation keeps the second
-card's speed advantage. RTX 3080 + Radeon RX 470: prompts 197 → 520 tokens per second with generation unchanged at
-24.6. The RTX 3080 alone gets either more prompt speed or more generation speed, not both: 628 / 6.6 or 433 / 10.9.
+card's speed advantage. RTX 3080 + Radeon RX 470: prompts 197 → 720 tokens per second with generation unchanged at
+24.6. That beats the RTX 3080 alone at both: on its own it gets either 628 prompt / 6.6 generation or 433 / 10.9.
 
 **For:** layer split (the default `-sm layer`) across a fast card and a slower one that holds the layers that don't
 fit the fast card. Mixed vendors work (CUDA + Vulkan). Any model; measured on Qwen3.8-27B.
@@ -27,7 +27,7 @@ RTX 3080 12 GB (PCIe 3.0 x4 chipset slot) + Radeon RX 470 4 GB, Ryzen 9 3900X, 8
 | RTX 3080 alone, 55 layers (the rest on the CPU), set up for generation | out of memory at this batch size | 433 | 10.9 |
 | RTX 3080 alone, 44 layers, set up for prompts | 628 | | 6.6 |
 | both cards | 197 | 203 | 24.6 |
-| **both cards, `GGML_SCHED_OFFLOAD_PEER=1`** | **518-523** | 204 | **24.6** |
+| **both cards, `GGML_SCHED_OFFLOAD_PEER=1`** | **720** | 346 | **24.2-24.6** |
 
 After a 30,720-token conversation, a 2,048-token prompt (q8_0 context cache, flash attention):
 
@@ -35,10 +35,11 @@ After a 30,720-token conversation, a 2,048-token prompt (q8_0 context cache, fla
 |---|---|---|
 | RTX 3080 alone, 50 layers, 512-token batches (after 32,512 tokens) | 319 | 4.4 |
 | both cards | 106 | 17.7 |
-| **both cards, with the patch** | **441** | 18.7 |
+| **both cards, with the patch** | **572** | 19.1 |
 
-Quality: perplexity in 2,048-token chunks (79 chunks) 4.2714 with the patch, 4.2713 without (± 0.032). Both cards on
-Vulkan (`-dev Vulkan1,Vulkan0`) with the patch: prompts 447.
+Quality: perplexity in 2,048-token chunks (79 chunks) 4.2714 with the patch, 4.2713 without (± 0.032), and the patch
+computes it 2.3× faster (5.4 s a chunk against 12.5). Both cards on Vulkan (`-dev Vulkan1,Vulkan0`) with the patch:
+prompts 613.
 
 ## Use it
 
@@ -50,13 +51,16 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
 - `-dev` names the fast card first. `build/bin/llama-server --list-devices` shows the names on your machine.
 - `-ts` splits the layers. Give the slower card what doesn't fit the fast one, and leave the fast card about 1 GB free
   for its working memory.
-- `-b 2048 -ub 2048`: the weights are copied once per batch, so bigger batches pay. At 512 the patch breaks even.
+- `-b 2048 -ub 2048`: the weights are copied once per batch, so bigger batches pay most. At 512-token batches prompts
+  still gain (204 → 346), but the RTX 3080 alone set up for prompts is faster there.
 
 ## Limits
 
 - Experimental: one machine, one model family.
 - The weights of the slower card's layers are copied through system RAM for every prompt batch (about 2.7 GB per
-  batch here, at about 1.2 GB/s). That copy is most of a batch's time; a faster slot for the fast card shortens it.
+  batch here), through two pinned buffers so the read and the write overlap. The fast card's slot sets the speed
+  (here PCIe 3.0 x4); a faster slot shortens it. `GGML_SCHED_OFFLOAD_PEER_GENERIC_COPY=1` uses llama.cpp's own copy
+  (slower; for comparison).
 - Pipeline parallelism is off while the variable is set (prompts run on one card, so it has nothing to overlap).
 - If you applied an earlier version of this patch, apply on a fresh branch (`apply.sh --branch patched ...` from
   master): the old commit has another title, so `apply.sh` can't tell it is already there.
@@ -66,4 +70,5 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
 `ggml-backend.cpp`: the scheduler's op offload also takes weights on a lower-priority card, for graphs whose matmuls
 are large enough to offload (prompt batches). The output layer stays put, each copied input is kept once, and a write
 into the slower card's own cache doesn't pull the next ops back to it. `src/llama-context.cpp`: llama.cpp doesn't pin a
-layer's norms to the slower card for batches of 32+ tokens. One commit.
+layer's norms to the slower card for batches of 32+ tokens. The copy of the slower card's weights goes through two
+pinned host buffers, queued on the fast card's stream. One commit.
