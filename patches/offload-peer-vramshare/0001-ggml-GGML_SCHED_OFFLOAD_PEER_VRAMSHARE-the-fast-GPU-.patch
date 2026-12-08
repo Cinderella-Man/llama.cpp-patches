@@ -1,0 +1,694 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:37:19 +0100
+Subject: [PATCH] ggml: GGML_SCHED_OFFLOAD_PEER_VRAMSHARE: the fast GPU copies
+ a slower GPU's weights straight from its memory (experiment)
+
+With sched-offload-peer, the weights of a slower card's layers are copied to the fast card for every prompt batch,
+through host memory. With VRAMShare the fast card can read the slower card's memory directly, so the copy needs no
+CPU, no host memory and no host thread:
+
+- ggml-vulkan: GGML_VK_EXPORT_BUFFERS=1 allocates the device's buffers as dma-bufs (vulkan-allreduce-shared-vram's
+  export allocation); proc ggml_backend_vk_buffer_get_dmabuf hands out the fd.
+- ggml-cuda: proc ggml_backend_cuda_import_dmabuf maps such a dma-buf on a CUDA device (the device's nvidia-drm
+  imports it, NVIDIA_GEM_EXPORT_DMABUF_MEMORY puts the memory object into a /dev/nvidiactl fd, cuImportExternalMemory);
+  ggml_backend_cuda_memcpy_device_async copies device to device; a side stream with events
+  (ggml_backend_cuda_side_copy / _side_wait_main / _side_mark / _main_wait_mark).
+- ggml-backend: GGML_SCHED_OFFLOAD_PEER_VRAMSHARE=1 copies each offloaded weight from the mapping on the fast card's
+  stream; GGML_SCHED_OFFLOAD_PEER_OVERLAP=1 groups the weights by layer, places their copies in a two-slot ring outside
+  the graph allocator and copies each group on the side stream two groups ahead, so the copies overlap the compute.
+  GGML_SCHED_PEER_DEBUG=1 says why the overlap stays off when it does.
+
+An AMD card's buffers stay in its video memory only with VRAMShare's amdgpu_nv_peer loaded (amdgpu otherwise moves an
+exported buffer to system RAM).
+
+RTX 3080 (PCIe 3.0 x4 chipset slot) + Radeon RX 470, Qwen3.8-27B UD-IQ4_XS, CUDA + Vulkan -ts 4,1, -ub 2048,
+pp2048: pinned host copy (sched-offload-peer) 716-725, VRAMShare copy 713-718, VRAMShare copy + overlap 727-739;
+generation 24.2-24.6 in all three; perplexity identical. On this slot both copies are capped near 2.9 GB/s; the
+overlap can hide only the first two layers' copies behind the fast card's own layers (a bigger ring does not fit).
+Built for faster links (both cards behind a PCIe switch), where a layer's copy is shorter than its compute.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend.cpp                | 255 ++++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu          | 208 ++++++++++++++++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     |  49 ++++-
+ 4 files changed, 505 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ddbf8a6e2..235cc45c2 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1260,6 +1260,19 @@ struct ggml_backend_sched {
+     ggml_backend_event_t  peer_stage_ev[GGML_SCHED_MAX_BACKENDS][2];
+     int                   peer_stage_next[GGML_SCHED_MAX_BACKENDS];
+     int                   peer_stage_rec[GGML_SCHED_MAX_BACKENDS];   // bit b: event b has been recorded
++    // GGML_SCHED_OFFLOAD_PEER_VRAMSHARE: a slower card's weight buffers as mapped on the fast card (ptr NULL: failed)
++    struct { ggml_backend_buffer_t buf; int dst_id; void * ptr; } peer_map[64];
++    int                   n_peer_map;
++    // GGML_SCHED_OFFLOAD_PEER_OVERLAP (with _VRAMSHARE): the offloaded weights of each slower-card layer (a group) are
++    // copied ahead, on the fast card's side stream, into a ring of two slots outside the graph allocator; the compute
++    // stream waits only for its group's copy. One fast backend.
++    ggml_backend_buffer_t peer_ring;
++    int                   peer_ring_backend;
++    size_t                peer_ring_slot;
++    int                   n_peer_groups;
++    struct { int first_split, last_split, first_input, n_inputs, mark; } peer_groups[512];
++    struct { struct ggml_tensor * cpy; const void * src; } peer_inputs[4096];
++    int                   n_peer_inputs;
+ 
+     int debug;
+ 
+@@ -1328,6 +1341,9 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
+     return -1;
+ }
+ 
++static void ggml_backend_sched_peer_plan(ggml_backend_sched_t sched);
++static void ggml_backend_sched_peer_issue(ggml_backend_sched_t sched, int g);
++
+ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
+     ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+     if (buffer == NULL) {
+@@ -2156,6 +2172,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ }
+ 
+ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
++    // GGML_SCHED_OFFLOAD_PEER_OVERLAP: place the slower card's offloaded weights in the ring before the allocator runs
++    ggml_backend_sched_peer_plan(sched);
++
+     bool backend_ids_changed = false;
+     for (int i = 0; i < sched->graph.n_nodes; i++) {
+         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
+@@ -2276,6 +2295,197 @@ static bool ggml_backend_sched_peer_copy(ggml_backend_sched_t sched, int dst_id,
+     return true;
+ }
+ 
++// GGML_SCHED_OFFLOAD_PEER_VRAMSHARE: the fast card copies a slower card's weight straight from that card's memory,
++// mapped through VRAMShare: the slower card's buffers are exported as dma-bufs (Vulkan, GGML_VK_EXPORT_BUFFERS=1) and
++// imported by the fast card's CUDA; the copy is a device-to-device copy on the fast card's stream (its copy engine
++// reads across PCIe; no host memory, no CPU). Returns false when either side cannot (then the pinned copy runs).
++typedef int    (*ggml_sched_vk_get_dmabuf_t)(ggml_backend_buffer_t, size_t *);
++typedef void * (*ggml_sched_cuda_import_dmabuf_t)(ggml_backend_t, int, size_t);
++typedef bool   (*ggml_sched_cuda_memcpy_t)(ggml_backend_t, void *, const void *, size_t);
++
++// The address on the fast card (backend dst_id) of src, a tensor in a slower card's buffer mapped through VRAMShare;
++// NULL when the buffer is not exported or the import fails (the result is remembered per buffer).
++static const void * ggml_backend_sched_peer_map(ggml_backend_sched_t sched, int dst_id, ggml_backend_t backend_src,
++                                                const struct ggml_tensor * src) {
++    ggml_backend_t        backend_dst = sched->backends[dst_id];
++    ggml_backend_buffer_t sbuf        = src->view_src ? src->view_src->buffer : src->buffer;
++    if (sbuf == NULL || !ggml_is_contiguous(src) || src->data == NULL) {
++        return NULL;
++    }
++    ggml_backend_reg_t reg_src = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_src));
++    ggml_backend_reg_t reg_dst = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_dst));
++    auto get_fd = (ggml_sched_vk_get_dmabuf_t) ggml_backend_reg_get_proc_address(reg_src, "ggml_backend_vk_buffer_get_dmabuf");
++    auto import = (ggml_sched_cuda_import_dmabuf_t) ggml_backend_reg_get_proc_address(reg_dst, "ggml_backend_cuda_import_dmabuf");
++    if (get_fd == NULL || import == NULL) {
++        return NULL;
++    }
++    int k = 0;
++    while (k < sched->n_peer_map && !(sched->peer_map[k].buf == sbuf && sched->peer_map[k].dst_id == dst_id)) {
++        k++;
++    }
++    if (k == sched->n_peer_map) {
++        if (k == (int) (sizeof(sched->peer_map) / sizeof(sched->peer_map[0]))) {
++            return NULL;
++        }
++        size_t size = 0;
++        const int fd = get_fd(sbuf, &size);
++        sched->peer_map[k].buf    = sbuf;
++        sched->peer_map[k].dst_id = dst_id;
++        sched->peer_map[k].ptr    = fd >= 0 ? import(backend_dst, fd, size) : NULL;
++        sched->n_peer_map++;
++        if (sched->peer_map[k].ptr != NULL) {
++            GGML_LOG_INFO("%s: %s maps %.1f MiB of %s through VRAMShare\n", __func__, ggml_backend_name(backend_dst),
++                          size / 1048576.0, ggml_backend_buffer_name(sbuf));
++        }
++    }
++    if (sched->peer_map[k].ptr == NULL) {
++        return NULL;
++    }
++    const size_t off = (size_t) ((const char *) src->data - (const char *) ggml_backend_buffer_get_base(sbuf));
++    return (const char *) sched->peer_map[k].ptr + off;
++}
++
++static bool ggml_backend_sched_peer_copy_vramshare(ggml_backend_sched_t sched, int dst_id, ggml_backend_t backend_src,
++                                                   const struct ggml_tensor * src, struct ggml_tensor * dst) {
++    ggml_backend_t backend_dst = sched->backends[dst_id];
++    auto copy = (ggml_sched_cuda_memcpy_t) ggml_backend_reg_get_proc_address(
++        ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_dst)), "ggml_backend_cuda_memcpy_device_async");
++    const void * p = copy != NULL && dst->data != NULL ? ggml_backend_sched_peer_map(sched, dst_id, backend_src, src) : NULL;
++    return p != NULL && copy(backend_dst, dst->data, p, ggml_nbytes(src));
++}
++
++typedef bool (*ggml_sched_cuda_side_copy_t)(ggml_backend_t, void *, const void *, size_t);
++typedef void (*ggml_sched_cuda_side_wait_t)(ggml_backend_t);
++typedef int  (*ggml_sched_cuda_side_mark_t)(ggml_backend_t);
++typedef void (*ggml_sched_cuda_main_wait_t)(ggml_backend_t, int);
++
++static int ggml_backend_sched_layer_of(const char * name) {
++    const char * p = strstr(name, "blk.");
++    return p != NULL ? atoi(p + 4) : -1;
++}
++
++// After the graph is split: group the slower card's offloaded weights by layer, place their copies in the ring and
++// map their sources. Anything that does not fit the plan leaves n_peer_groups at 0 (the copies then run as before).
++static void ggml_backend_sched_peer_plan(ggml_backend_sched_t sched) {
++    static const bool dbg = getenv("GGML_SCHED_PEER_DEBUG") != nullptr;
++#define PEER_PLAN_FAIL(why) do { if (dbg) { GGML_LOG_INFO("%s: no overlap: %s\n", __func__, why); } sched->n_peer_groups = 0; return; } while (0)
++    sched->n_peer_groups = 0;
++    sched->n_peer_inputs = 0;
++    static const bool overlap = getenv("GGML_SCHED_OFFLOAD_PEER_OVERLAP") != nullptr &&
++                                getenv("GGML_SCHED_OFFLOAD_PEER_VRAMSHARE") != nullptr;
++    if (!overlap) {
++        return;
++    }
++    if (!sched->peer_large_batch || sched->n_copies != 1) {
++        if (dbg) { GGML_LOG_INFO("%s: no overlap: large batch %d, copies %d\n", __func__, (int) sched->peer_large_batch, sched->n_copies); }
++        return;
++    }
++    int    fast = -1;
++    int    prev_layer = -2;
++    size_t group_bytes = 0, slot = 0;
++    const int max_groups = (int) (sizeof(sched->peer_groups) / sizeof(sched->peer_groups[0]));
++    const int max_inputs = (int) (sizeof(sched->peer_inputs) / sizeof(sched->peer_inputs[0]));
++    // pass 1: groups, inputs, sizes
++    for (int s = 0; s < sched->n_splits; s++) {
++        struct ggml_backend_sched_split * split = &sched->splits[s];
++        for (int j = 0; j < split->n_inputs; j++) {
++            struct ggml_tensor * input = split->inputs[j];
++            ggml_backend_buffer_t ib = input->view_src ? input->view_src->buffer : input->buffer;
++            const int in_id = ggml_backend_sched_backend_from_buffer(sched, input, input);
++            if (ib == NULL || ggml_backend_buffer_get_usage(ib) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++                ggml_backend_buffer_is_host(ib) || in_id <= split->backend_id || in_id >= sched->n_backends - 1) {
++                continue;
++            }
++            if (fast == -1) {
++                fast = split->backend_id;
++            }
++            if (split->backend_id != fast || sched->n_peer_inputs == max_inputs) {
++                PEER_PLAN_FAIL("a second fast backend, or too many inputs");
++            }
++            const int layer = ggml_backend_sched_layer_of(input->name);
++            if (sched->n_peer_groups == 0 || layer != prev_layer || layer < 0) {
++                if (sched->n_peer_groups == max_groups) {
++                    PEER_PLAN_FAIL("too many groups");
++                }
++                auto & g = sched->peer_groups[sched->n_peer_groups++];
++                g.first_split = s;
++                g.first_input = sched->n_peer_inputs;
++                g.n_inputs    = 0;
++                group_bytes   = 0;
++            }
++            auto & g = sched->peer_groups[sched->n_peer_groups - 1];
++            struct ggml_tensor * cpy = tensor_copy(input, fast, 0);
++            if (cpy == NULL || cpy->buffer != NULL || cpy->data != NULL) {
++                if (dbg) { GGML_LOG_INFO("%s: input %s: copy %p buffer %p data %p\n", __func__, input->name, (void *) cpy,
++                                         cpy ? (void *) cpy->buffer : NULL, cpy ? cpy->data : NULL); }
++                PEER_PLAN_FAIL("an input's copy is missing or already placed");
++            }
++            const void * src = ggml_backend_sched_peer_map(sched, fast, sched->backends[in_id], input);
++            if (src == NULL) {
++                PEER_PLAN_FAIL("a source is not mapped through VRAMShare");
++            }
++            sched->peer_inputs[sched->n_peer_inputs].cpy = cpy;
++            sched->peer_inputs[sched->n_peer_inputs].src = src;
++            sched->n_peer_inputs++;
++            g.n_inputs++;
++            g.last_split = s;
++            group_bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(sched->bufts[fast], cpy), 256);  // CUDA pads quantized rows
++            slot = group_bytes > slot ? group_bytes : slot;
++            prev_layer = layer;
++        }
++    }
++    if (sched->n_peer_groups == 0) {
++        if (dbg) { GGML_LOG_INFO("%s: no overlap: no offloaded weights of a slower card in %d splits\n", __func__, sched->n_splits); }
++        return;
++    }
++    ggml_backend_t backend = sched->backends[fast];
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++    if (ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_side_copy") == NULL) {
++        PEER_PLAN_FAIL("the fast backend has no side stream");
++    }
++    // the ring: two slots of the largest group
++    if (sched->peer_ring == NULL || sched->peer_ring_backend != fast || sched->peer_ring_slot < slot) {
++        ggml_backend_buffer_free(sched->peer_ring);
++        sched->peer_ring = ggml_backend_buft_alloc_buffer(sched->bufts[fast], 2 * slot + 256);
++        sched->peer_ring_backend = fast;
++        sched->peer_ring_slot    = slot;
++        if (sched->peer_ring == NULL) {
++            GGML_LOG_WARN("%s: no room for the overlap's ring (2 x %.1f MiB); copies stay on the compute stream\n", __func__,
++                          slot / 1048576.0);
++            sched->n_peer_groups = 0;
++            return;
++        }
++        GGML_LOG_INFO("%s: overlap ring 2 x %.1f MiB on %s, %d groups\n", __func__, slot / 1048576.0,
++                      ggml_backend_name(backend), sched->n_peer_groups);
++    }
++    if (dbg) { GGML_LOG_INFO("%s: %d groups, %d inputs, slot %.1f MiB\n", __func__, sched->n_peer_groups, sched->n_peer_inputs, slot / 1048576.0); }
++    char * base = (char *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(sched->peer_ring), 256);
++    for (int g = 0; g < sched->n_peer_groups; g++) {
++        size_t off = 0;
++        for (int i = 0; i < sched->peer_groups[g].n_inputs; i++) {
++            struct ggml_tensor * cpy = sched->peer_inputs[sched->peer_groups[g].first_input + i].cpy;
++            ggml_backend_tensor_alloc(sched->peer_ring, cpy, base + (size_t) (g % 2) * sched->peer_ring_slot + off);
++            off += GGML_PAD(ggml_backend_buft_get_alloc_size(sched->bufts[fast], cpy), 256);
++        }
++    }
++}
++#undef PEER_PLAN_FAIL
++
++// Queues group g's copies on the fast card's side stream, after the compute stream's work so far (which frees g's slot).
++static void ggml_backend_sched_peer_issue(ggml_backend_sched_t sched, int g) {
++    ggml_backend_t backend = sched->backends[sched->peer_ring_backend];
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++    auto side_copy = (ggml_sched_cuda_side_copy_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_side_copy");
++    auto side_wait = (ggml_sched_cuda_side_wait_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_side_wait_main");
++    auto side_mark = (ggml_sched_cuda_side_mark_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_side_mark");
++    side_wait(backend);
++    for (int i = 0; i < sched->peer_groups[g].n_inputs; i++) {
++        auto & in = sched->peer_inputs[sched->peer_groups[g].first_input + i];
++        GGML_ASSERT(side_copy(backend, in.cpy->data, in.src, ggml_nbytes(in.cpy)));
++    }
++    sched->peer_groups[g].mark = side_mark(backend);
++}
++
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     const int split_backend_id = split->backend_id;
+@@ -2283,6 +2493,11 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+ 
++    // GGML_SCHED_OFFLOAD_PEER_OVERLAP: copied ahead into the ring on the side stream (ggml_backend_sched_peer_issue)
++    if (sched->n_peer_groups > 0 && input_cpy->buffer != NULL && input_cpy->buffer == sched->peer_ring) {
++        return false;
++    }
++
+     // read before the previous split, wait for the copy only
+     if (split == &sched->splits[sched->prefetch_split]) {
+         for (int i = 0; i < sched->n_prefetched; i++) {
+@@ -2318,13 +2533,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     {
+         static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr &&
+                                          getenv("GGML_SCHED_OFFLOAD_PEER_GENERIC_COPY") == nullptr;
++        static const bool peer_vramshare = getenv("GGML_SCHED_OFFLOAD_PEER_VRAMSHARE") != nullptr;
+         if (peer_offload && sched->n_copies == 1 && input_buf != NULL &&
+             ggml_backend_buffer_get_usage(input_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ggml_backend_buffer_is_host(input_buf) &&
+             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+-            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+-            !(split_backend->iface.cpy_tensor_async && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) &&
+-            ggml_backend_sched_peer_copy(sched, split_backend_id, input_backend, input, input_cpy)) {
+-            return false;
++            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            if (split_backend->iface.cpy_tensor_async && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++                return false;
++            }
++            if (peer_vramshare && ggml_backend_sched_peer_copy_vramshare(sched, split_backend_id, input_backend, input, input_cpy)) {
++                return false;
++            }
++            if (ggml_backend_sched_peer_copy(sched, split_backend_id, input_backend, input, input_cpy)) {
++                return false;
++            }
+         }
+     }
+ 
+@@ -2421,11 +2643,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+     int prev_backend_id = -1;
+ 
++    // GGML_SCHED_OFFLOAD_PEER_OVERLAP: the first two groups' copies ahead; later ones as each slot frees
++    int peer_g = 0;  // the next group to start computing
++    ggml_sched_cuda_main_wait_t peer_main_wait = NULL;
++    if (sched->n_peer_groups > 0) {
++        peer_main_wait = (ggml_sched_cuda_main_wait_t) ggml_backend_reg_get_proc_address(
++            ggml_backend_dev_backend_reg(ggml_backend_get_device(sched->backends[sched->peer_ring_backend])),
++            "ggml_backend_cuda_main_wait_mark");
++        for (int g = 0; g < sched->n_peer_groups && g < 2; g++) {
++            ggml_backend_sched_peer_issue(sched, g);
++        }
++    }
++
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        if (peer_g < sched->n_peer_groups && sched->peer_groups[peer_g].first_split == split_id) {
++            peer_main_wait(split_backend, sched->peer_groups[peer_g].mark);
++        }
++
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+@@ -2503,6 +2741,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
++        // the group's last split is queued: its slot frees after it, so the group two ahead can be copied into it
++        if (peer_g < sched->n_peer_groups && sched->peer_groups[peer_g].last_split == split_id) {
++            if (peer_g + 2 < sched->n_peer_groups) {
++                ggml_backend_sched_peer_issue(sched, peer_g + 2);
++            }
++            peer_g++;
++        }
++
+         prev_backend_id = split_backend_id;
+     }
+ 
+@@ -2605,6 +2851,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+             ggml_backend_event_free(sched->peer_stage_ev[b][k]);
+         }
+     }
++    ggml_backend_buffer_free(sched->peer_ring);
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 41458dc62..d3bb31729 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -95,6 +95,13 @@
+ #include <cstdlib>
+ #include <string>
+ #include <vector>
++#if defined(__linux__)
++#include <climits>
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#endif
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #include "ggml-backend-dl.h"
+@@ -5122,8 +5129,209 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+     GGML_UNUSED(reg);
+ }
+ 
++#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// VRAMShare: another GPU's memory, exported as a dma-buf, mapped for the CUDA device of `backend`: the device's
++// nvidia-drm imports the dma-buf (PRIME), puts the memory object behind it into a /dev/nvidiactl fd, and CUDA imports
++// that as an opaque fd. Kernels and copies on the device then read the other GPU's memory across PCIe. An AMD card's
++// buffer stays in its video memory only with VRAMShare's amdgpu_nv_peer loaded (otherwise amdgpu moves it to system
++// RAM). Returns the device pointer, nullptr on failure (logged once). The mapping lives as long as the process.
++struct ggml_cuda_dmabuf_prime   { uint32_t handle, flags; int32_t fd; };
++struct ggml_cuda_dmabuf_export  { uint32_t handle, pad; uint64_t nvkms_params_ptr, nvkms_params_size; };
++struct ggml_cuda_dmabuf_nvkms   { int mem_fd; };
++#define GGML_CUDA_IOCTL_PRIME_FD_TO_HANDLE   _IOWR('d', 0x2e, ggml_cuda_dmabuf_prime)
++#define GGML_CUDA_IOCTL_NV_EXPORT_DMABUF_MEM _IOWR('d', 0x40 + 0x0d, ggml_cuda_dmabuf_export)
++
++static void * ggml_backend_cuda_import_dmabuf(ggml_backend_t backend, int dmabuf_fd, size_t size) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend) || dmabuf_fd < 0 || size == 0) {
++        return nullptr;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(cuda_ctx->device);
++    // the dma-buf's own size (the allocation can be larger than the buffer)
++    const off_t dmabuf_size = lseek(dmabuf_fd, 0, SEEK_END);
++    lseek(dmabuf_fd, 0, SEEK_SET);
++    if (dmabuf_size > 0 && (size_t) dmabuf_size > size) {
++        size = (size_t) dmabuf_size;
++    }
++    auto fail = [](const char * what) -> void * {
++        static bool said = false;
++        if (!said) {
++            GGML_LOG_WARN("%s: VRAMShare import failed: %s (amdgpu_nv_peer / VRAMShare's nvidia-drm loaded?)\n", __func__, what);
++            said = true;
++        }
++        return nullptr;
++    };
++    char bus[32] = {0};
++    if (cudaDeviceGetPCIBusId(bus, sizeof(bus), cuda_ctx->device) != cudaSuccess) {
++        return fail("PCI bus id");
++    }
++    for (char * p = bus; *p; p++) {
++        *p = (char) tolower(*p);
++    }
++    std::string node;
++    if (DIR * d = opendir("/sys/class/drm")) {
++        while (dirent * e = readdir(d)) {
++            if (strncmp(e->d_name, "renderD", 7) != 0) {
++                continue;
++            }
++            char link[PATH_MAX], real[PATH_MAX];
++            snprintf(link, sizeof(link), "/sys/class/drm/%s/device", e->d_name);
++            if (!realpath(link, real)) {
++                continue;
++            }
++            const char * base = strrchr(real, '/');
++            if (base && strcmp(base + 1, bus) == 0) {
++                node = std::string("/dev/dri/") + e->d_name;
++            }
++        }
++        closedir(d);
++    }
++    if (node.empty()) {
++        return fail("no render node for the CUDA device");
++    }
++    const int render_fd = open(node.c_str(), O_RDWR | O_CLOEXEC);
++    if (render_fd < 0) {
++        return fail("open the render node");
++    }
++    ggml_cuda_dmabuf_prime ph = { 0, 0, dmabuf_fd };
++    if (ioctl(render_fd, GGML_CUDA_IOCTL_PRIME_FD_TO_HANDLE, &ph) < 0) {
++        close(render_fd);
++        return fail("PRIME_FD_TO_HANDLE");
++    }
++    const int mem_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
++    if (mem_fd < 0) {
++        close(render_fd);
++        return fail("open /dev/nvidiactl");
++    }
++    ggml_cuda_dmabuf_nvkms  kp = { mem_fd };
++    ggml_cuda_dmabuf_export ep = { ph.handle, 0, (uint64_t) (uintptr_t) &kp, sizeof(kp) };
++    if (ioctl(render_fd, GGML_CUDA_IOCTL_NV_EXPORT_DMABUF_MEM, &ep) < 0) {
++        close(mem_fd);
++        close(render_fd);
++        return fail("NVIDIA_GEM_EXPORT_DMABUF_MEMORY");
++    }
++    CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd;
++    memset(&hd, 0, sizeof(hd));
++    hd.type      = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
++    hd.handle.fd = mem_fd;  // CUDA owns it on success
++    hd.size      = size;
++    CUexternalMemory ext = nullptr;
++    if (cuImportExternalMemory(&ext, &hd) != CUDA_SUCCESS) {
++        close(mem_fd);
++        close(render_fd);
++        return fail("cuImportExternalMemory");
++    }
++    CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd;
++    memset(&bd, 0, sizeof(bd));
++    bd.size = size;
++    CUdeviceptr ptr = 0;
++    if (cuExternalMemoryGetMappedBuffer(&ptr, ext, &bd) != CUDA_SUCCESS) {
++        cuDestroyExternalMemory(ext);
++        close(render_fd);
++        return fail("cuExternalMemoryGetMappedBuffer");
++    }
++    // the render fd keeps the GEM handle (and so the import) alive for the process
++    return (void *) ptr;
++}
++#endif
++
++// A copy between two device pointers on the backend's stream (one may be another GPU's memory mapped by
++// ggml_backend_cuda_import_dmabuf).
++static bool ggml_backend_cuda_memcpy_device_async(ggml_backend_t backend, void * dst, const void * src, size_t size) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(cuda_ctx->device);
++    return cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, cuda_ctx->stream()) == cudaSuccess;
++}
++
++// A second stream per device for copies that overlap the compute stream (GGML_SCHED_OFFLOAD_PEER_OVERLAP): copies are
++// queued on it, the side stream can wait for the compute stream's current point, and the compute stream can wait for a
++// mark on the side stream (a ring of events per device).
++struct ggml_cuda_side_state {
++    cudaStream_t stream = nullptr;
++    cudaEvent_t  main_ev[8] = {};
++    int          main_next = 0;
++    cudaEvent_t  mark[64] = {};
++    int          mark_next = 0;
++};
++static ggml_cuda_side_state g_cuda_side[GGML_CUDA_MAX_DEVICES];
++
++static ggml_cuda_side_state & ggml_cuda_side(int device) {
++    ggml_cuda_side_state & st = g_cuda_side[device];
++    if (st.stream == nullptr) {
++        ggml_cuda_set_device(device);
++        CUDA_CHECK(cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking));
++        for (cudaEvent_t & e : st.main_ev) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
++        }
++        for (cudaEvent_t & e : st.mark) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
++        }
++    }
++    return st;
++}
++
++static bool ggml_backend_cuda_side_copy(ggml_backend_t backend, void * dst, const void * src, size_t size) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_side_state & st = ggml_cuda_side(cuda_ctx->device);
++    ggml_cuda_set_device(cuda_ctx->device);
++    return cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, st.stream) == cudaSuccess;
++}
++
++// The side stream waits for everything queued on the compute stream so far.
++static void ggml_backend_cuda_side_wait_main(ggml_backend_t backend) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_side_state & st = ggml_cuda_side(cuda_ctx->device);
++    ggml_cuda_set_device(cuda_ctx->device);
++    cudaEvent_t e = st.main_ev[st.main_next++ % 8];
++    CUDA_CHECK(cudaEventRecord(e, cuda_ctx->stream()));
++    CUDA_CHECK(cudaStreamWaitEvent(st.stream, e, 0));
++}
++
++// A mark after everything queued on the side stream so far; the compute stream can wait for it.
++static int ggml_backend_cuda_side_mark(ggml_backend_t backend) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_side_state & st = ggml_cuda_side(cuda_ctx->device);
++    ggml_cuda_set_device(cuda_ctx->device);
++    const int k = st.mark_next++ % 64;
++    CUDA_CHECK(cudaEventRecord(st.mark[k], st.stream));
++    return k;
++}
++
++static void ggml_backend_cuda_main_wait_mark(ggml_backend_t backend, int k) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_side_state & st = ggml_cuda_side(cuda_ctx->device);
++    ggml_cuda_set_device(cuda_ctx->device);
++    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), st.mark[k], 0));
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (strcmp(name, "ggml_backend_cuda_import_dmabuf") == 0) {
++        return (void *)ggml_backend_cuda_import_dmabuf;
++    }
++#endif
++    if (strcmp(name, "ggml_backend_cuda_memcpy_device_async") == 0) {
++        return (void *)ggml_backend_cuda_memcpy_device_async;
++    }
++    if (strcmp(name, "ggml_backend_cuda_side_copy") == 0) {
++        return (void *)ggml_backend_cuda_side_copy;
++    }
++    if (strcmp(name, "ggml_backend_cuda_side_wait_main") == 0) {
++        return (void *)ggml_backend_cuda_side_wait_main;
++    }
++    if (strcmp(name, "ggml_backend_cuda_side_mark") == 0) {
++        return (void *)ggml_backend_cuda_side_mark;
++    }
++    if (strcmp(name, "ggml_backend_cuda_main_wait_mark") == 0) {
++        return (void *)ggml_backend_cuda_main_wait_mark;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 708ac2775..03bf729d3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1429,6 +1429,7 @@ struct ggml_backend_vk_buffer_context {
+     vk_device_ref device;
+     vk_buffer dev_buffer;
+     std::string name;
++    int dmabuf_fd = -1;  // GGML_VK_EXPORT_BUFFERS=1: the buffer's memory as a dma-buf, for another device to import
+ 
+     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
+         device(device),
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e12f1169c..013a5429d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,9 @@
+ #include "ggml-vulkan-common.h"
+ 
++#if !defined(_WIN32)
++#include <unistd.h>
++#endif
++
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+@@ -15182,9 +15186,26 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
+     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+     ggml_vk_destroy_buffer(ctx->dev_buffer);
++#if !defined(_WIN32)
++    if (ctx->dmabuf_fd >= 0) {
++        close(ctx->dmabuf_fd);
++    }
++#endif
+     delete ctx;
+ }
+ 
++// The dma-buf of a buffer allocated with GGML_VK_EXPORT_BUFFERS=1 (the fd stays the buffer's), -1 otherwise.
++static int ggml_backend_vk_buffer_get_dmabuf(ggml_backend_buffer_t buffer, size_t * size) {
++    if (buffer == nullptr || !ggml_backend_buffer_is_vk(buffer)) {
++        return -1;
++    }
++    ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
++    if (size != nullptr) {
++        *size = ggml_backend_buffer_get_size(buffer);
++    }
++    return ctx->dmabuf_fd;
++}
++
+ void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
+     return vk_ptr_base;
+ 
+@@ -15354,13 +15375,30 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+ 
+     vk_buffer dev_buffer = nullptr;
+-    try {
+-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+-    } catch (const vk::SystemError& e) {
+-        return nullptr;
++    int dmabuf_fd = -1;
++#if !defined(_WIN32)
++    // GGML_VK_EXPORT_BUFFERS=1: allocated as an exportable dma-buf, so another GPU can map this memory (VRAMShare; e.g.
++    // GGML_SCHED_OFFLOAD_PEER_VRAMSHARE, where the fast card copies a slower card's weights straight from its memory)
++    static const bool export_buffers = getenv("GGML_VK_EXPORT_BUFFERS") != nullptr;
++    if (export_buffers) {
++        try {
++            dev_buffer = ggml_vk_create_buffer_dmabuf_export(ctx->device, size, &dmabuf_fd);
++        } catch (const vk::SystemError & e) {
++            dev_buffer = nullptr;
++            dmabuf_fd  = -1;
++        }
++    }
++#endif
++    if (dev_buffer == nullptr) {
++        try {
++            dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
++        } catch (const vk::SystemError& e) {
++            return nullptr;
++        }
+     }
+ 
+     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
++    bufctx->dmabuf_fd = dmabuf_fd;
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+ }
+@@ -18632,6 +18670,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_vk_buffer_get_dmabuf") == 0) {
++        return (void *) ggml_backend_vk_buffer_get_dmabuf;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }

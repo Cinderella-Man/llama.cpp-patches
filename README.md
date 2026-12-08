@@ -26,12 +26,14 @@ the badge above is green when every patch still applies, builds, and passes llam
 | [tp-split-warning](patches/tp-split-warning) | `-sm tensor`: a warning, with a split that fits, when your cards have different free memory | two RTX 3090s, one partly in use: the suggested split runs | stable |
 | [cuda-allreduce-q8](patches/cuda-allreduce-q8) | CUDA, `-sm tensor` with CUDA P2P: prompt sums sent as 8-bit numbers | three RTX 3090s: prompts +24 %; two: +13 % | experimental |
 | [sched-offload-peer](patches/sched-offload-peer) | Layer split with a slower second card: the fast card does the prompt work, so the second card speeds up generation without slowing prompts | RTX 3080 + Radeon RX 470: prompts 197 → 720 tokens/s at 24.6 tokens/s generation, ahead of the RTX 3080 alone at both (628 / 6.6 set up for prompts, 433 / 10.9 for generation) | experimental |
+| [offload-peer-vramshare](patches/offload-peer-vramshare) | With sched-offload-peer and VRAMShare: the fast card reads the old card's weights straight from its memory (no CPU, no RAM), optionally overlapped with compute | RTX 3080 (PCIe 3.0 x4) + Radeon RX 470: prompts 727-739 against 716-725 through RAM; built for faster links | experimental |
 
 "Experimental" means newer, measured on one machine, with known limits; each patch's page says what was tested. Every patch changes nothing until you use what it is for (Vulkan, `-sm tensor`, layer split, or a setting).
 Some need others; `apply.sh` adds those for you:
 
 - `tp-async-allreduce` needs `cuda-allreduce-lanes`.
 - `cuda-allreduce-q8` needs `cuda-allreduce-lanes` and `tp-async-allreduce`.
+- `offload-peer-vramshare` needs `sched-offload-peer` and `vulkan-allreduce-shared-vram`.
 
 ## Apply and build
 

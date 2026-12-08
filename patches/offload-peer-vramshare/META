@@ -1,0 +1,5 @@
+summary="The offload's weight copy through VRAMShare: the fast card reads a slower card's memory directly, optionally overlapped with compute"
+backend="cuda"
+status="experimental"
+depends="vulkan-allreduce-shared-vram sched-offload-peer"
+switches="GGML_VK_EXPORT_BUFFERS=1 GGML_SCHED_OFFLOAD_PEER_VRAMSHARE=1 GGML_SCHED_OFFLOAD_PEER_OVERLAP=1 GGML_SCHED_PEER_DEBUG=1"
