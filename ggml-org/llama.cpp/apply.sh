@@ -86,7 +86,7 @@ git diff --quiet && git diff --cached --quiet ||
 
 # git am needs a committer; use a neutral one when none is configured.
 if ! git var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
-  export GIT_COMMITTER_NAME="llama.cpp-patches" GIT_COMMITTER_EMAIL="llama.cpp-patches@localhost"
+  export GIT_COMMITTER_NAME="patches" GIT_COMMITTER_EMAIL="patches@localhost"
 fi
 
 if [ -n "$branch" ]; then
@@ -142,7 +142,7 @@ for p in "${order[@]}"; do
     echo "The patches were last tested on llama.cpp $(cut -c1-9 "$here/BASE"); to use them now:" >&2
     args=${want[*]}; [ -z "$all" ] || args=--all
     echo "  git -C $top switch -c patched $(cat "$here/BASE") && $0 -C $top $args" >&2
-    echo "The daily check at github.com/Cinderella-Man/llama.cpp-patches/actions says when a refresh is out." >&2
+    echo "The daily check at github.com/Cinderella-Man/patches/actions says when a refresh is out." >&2
     exit 2
   fi
   done_list+=("$p")

@@ -43,7 +43,7 @@ else
 fi
 cd "$wt"
 git var GIT_COMMITTER_IDENT >/dev/null 2>&1 ||
-  export GIT_COMMITTER_NAME="llama.cpp-patches" GIT_COMMITTER_EMAIL="llama.cpp-patches@localhost"
+  export GIT_COMMITTER_NAME="patches" GIT_COMMITTER_EMAIL="patches@localhost"
 [ ! -d "$(git rev-parse --git-dir)/rebase-apply" ] || die "a git am is still open in $wt: finish it (git am --continue)"
 
 # The commit of a patch file in base..HEAD, by subject (empty when not applied).

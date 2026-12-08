@@ -42,7 +42,7 @@ jobs:
           cd llama.cpp
           master=$(git rev-parse HEAD)
           export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost
-          names=$(grep -v -e '^#' -e '^$' ../patches/series)
+          names=$(grep -v -e '^#' -e '^$' ../patches/ggml-org/llama.cpp/series)
           fail=0
           {
             echo "### Against llama.cpp $(git log -1 --format='%h (%cs)' "$master")"
@@ -52,7 +52,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           for p in $names --all; do
             git reset -q --hard "$master"
-            if out=$(../patches/apply.sh "$p" 2>&1); then r=yes; else r="**no**"; fail=1; echo "$out"; fi
+            if out=$(../patches/ggml-org/llama.cpp/apply.sh "$p" 2>&1); then r=yes; else r="**no**"; fail=1; echo "$out"; fi
             echo "| ${p/--all/all together} | $r |" >> "$GITHUB_STEP_SUMMARY"
           done
           exit $fail
@@ -69,7 +69,7 @@ jobs:
         run: |
           git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp llama.cpp
           git -C llama.cpp checkout -q ${{ needs.apply.outputs.llama }}
-          GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/apply.sh -C llama.cpp --all
+          GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/ggml-org/llama.cpp/apply.sh -C llama.cpp --all
 
       # As llama.cpp's own Vulkan job (build-vulkan.yml, ubuntu-llvmpipe).
       - name: Dependencies
@@ -122,7 +122,7 @@ jobs:
           git config --global --add safe.directory '*'
           git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp llama.cpp
           git -C llama.cpp checkout -q ${{ needs.apply.outputs.llama }}
-          GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/apply.sh -C llama.cpp --all
+          GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/ggml-org/llama.cpp/apply.sh -C llama.cpp --all
 
       # As llama.cpp's own CUDA job (build-cuda-ubuntu.yml); one architecture (RTX 30) to keep it short.
       - name: Build
