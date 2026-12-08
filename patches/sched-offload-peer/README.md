@@ -57,11 +57,11 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
   -dev CUDA0,Vulkan0 -ts 4,1 -b 2048 -ub 2048 -c 32768 -ctk q8_0 -ctv q8_0 -np 1
 ```
 
-With a shorter context there is room for 4,096-token batches:
+With a shorter context (12K) there is room for 4,096-token batches:
 
 ```bash
 GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
-  -dev CUDA0,Vulkan0 -ts 4,1 -b 4096 -ub 4096 -c 16384 -ctk q8_0 -ctv q8_0 -np 1
+  -dev CUDA0,Vulkan0 -ts 4,1 -b 4096 -ub 4096 -c 12288 -ctk q8_0 -ctv q8_0 -np 1
 ```
 
 - `-dev` names the fast card first. `build/bin/llama-server --list-devices` shows the names on your machine.
@@ -76,10 +76,12 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
   which `llama-server` doesn't.
 
 Measured with llama-server, one chat, a 3,366-token prompt: the first line read it at 672 tokens per second (stock
-llama.cpp: 205) and answered at 23.7; the second at 873. Short messages (80 tokens) and generation run as fast as
+llama.cpp: 205) and answered at 23.7; the second at 909. With `-c 16384` the second line loaded but ran out of CUDA's
+scratch memory on the first long prompt in a fresh build (that memory is not part of llama.cpp's plan): if that happens,
+use a smaller `-c` or `-ub`. Short messages (80 tokens) and generation run as fast as
 stock llama.cpp (86-100 and 24.1-24.2 tokens per second): batches under 256 tokens stay on the slower card, where they
 are quicker than copying its weights over (`GGML_SCHED_OFFLOAD_PEER_MIN_BATCH` changes that limit). The RTX 3080
-alone with the second line's settings (46 layers): 625-719 and 6.3-6.5. A prompt a little longer than a batch reads
+alone with 4,096-token batches (46 layers, a 16K context): 625-719 and 6.3-6.5. A prompt a little longer than a batch reads
 slower per token, because its last, partial batch pays the whole copy.
 
 Checked as a reader would (fresh clones of llama.cpp master `aa16847d7` and this repository, `apply.sh`, CUDA + Vulkan

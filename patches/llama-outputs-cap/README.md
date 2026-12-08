@@ -34,8 +34,9 @@ memory before:
 | `-ub 2048` | 859 | 24.6 |
 | `LLAMA_N_OUTPUTS_MAX=64`, `-ub 4096` | 1,089 | 24.7 |
 
-`llama-server` (no cap needed), a 3,301-token prompt: 704-719 at `-c 32768 -ub 2048`, 930-953 at
-`-c 16384 -b 4096 -ub 4096`. With a 32K context the RTX 3080 had no room left for 4,096-token batches.
+`llama-server` (no cap needed), a 3,366-token chat prompt: 672 at `-c 32768 -ub 2048`, 909 at
+`-c 12288 -b 4096 -ub 4096`. With a 32K context the RTX 3080 had no room left for 4,096-token batches, and at 16K the
+first long prompt can run out of CUDA's scratch memory.
 
 ## Use it
 
