@@ -6,7 +6,9 @@ Subject: [PATCH] llama: LLAMA_N_OUTPUTS_MAX: plan fewer rows of logits than
 
 The worst-case graph reserves one row of logits per token of a batch on the device that holds the output layer
 (n_outputs_max defaults to n_batch). With a 248K vocabulary and 2048-token batches that is 2 GB of video memory, which
-a chat never uses: it reads one row per sequence. llama_context_params has n_outputs_max, but no tool sets it.
+a chat never uses: it reads one row per sequence. llama-server and llama-cli set n_outputs_max to that; llama-bench,
+llama-completion and the other tools leave it at n_batch, so llama-bench reports fewer layers or smaller batches
+fitting than llama-server can run.
 
 LLAMA_N_OUTPUTS_MAX=<n> lowers it when the caller leaves it at 0: never below n_seq_max, ignored for embeddings and
 encoder models. A batch that asks for more outputs than the cap (llama-perplexity, for example) now fails in decode with

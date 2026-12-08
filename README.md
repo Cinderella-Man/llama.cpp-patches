@@ -4,7 +4,7 @@
 
 **What you get:** a faster llama.cpp, built from the newest llama.cpp code. Up to 25 % faster generation for i-quant
 models on Vulkan, faster prompts when one model is split across two or more cards (`-sm tensor`), a slower second
-card that speeds up generation without slowing prompts, and room for bigger prompt batches when a model doesn't fit.
+card that speeds up generation without slowing prompts.
 
 **Who it is for:** you build llama.cpp yourself, with Vulkan or CUDA, on Linux.
 
@@ -25,7 +25,7 @@ the badge above is green when every patch still applies, builds, and passes llam
 | [tp-async-allreduce](patches/tp-async-allreduce) | CUDA, `-sm tensor` on two cards: the cards exchange results while they compute (Qwen3.5 / 3.8 models) | Tesla V100 + RTX 3090: prompts +9 %; two RTX 3090s: +1 to 5 % | stable |
 | [tp-split-warning](patches/tp-split-warning) | `-sm tensor`: a warning, with a split that fits, when your cards have different free memory | two RTX 3090s, one partly in use: the suggested split runs | stable |
 | [cuda-allreduce-q8](patches/cuda-allreduce-q8) | CUDA, `-sm tensor` with CUDA P2P: prompt sums sent as 8-bit numbers | three RTX 3090s: prompts +24 %; two: +13 % | experimental |
-| [llama-outputs-cap](patches/llama-outputs-cap) | Room for more layers or bigger prompt batches: llama.cpp stops setting aside one row of results per prompt token (2 GB at 2,048-token batches for Qwen3.8) | RTX 3080 alone, the rest of Qwen3.8-27B in RAM: prompts 625 → 882 tokens/s, generation 6.6 → 7.9 | experimental |
+| [llama-outputs-cap](patches/llama-outputs-cap) | `llama-bench` measures what `llama-server` can run: it stops setting aside one row of results per prompt token (2 GB at 2,048-token batches for Qwen3.8), which `llama-server` never needs | RTX 3080 alone, the rest of Qwen3.8-27B in RAM, in `llama-bench`: 44 → 48 layers at 4,096-token batches, prompts 625 → 882 tokens/s | experimental |
 | [sched-offload-peer](patches/sched-offload-peer) | Layer split with a slower second card: the fast card does the prompt work, so the second card speeds up generation without slowing prompts | RTX 3080 + Radeon RX 470: prompts 197 → 859 tokens/s (1,089 with 4,096-token batches) at 24.6 tokens/s generation, ahead of the RTX 3080 alone at both (at best 882 / 7.9 set up for prompts, 433 / 10.9 for generation) | experimental |
 | [offload-peer-vramshare](patches/offload-peer-vramshare) | With sched-offload-peer and VRAMShare: the fast card reads the old card's weights straight from its memory (no CPU, no RAM), optionally overlapped with compute | RTX 3080 (PCIe 3.0 x4) + Radeon RX 470: prompts 882-888 against 859 through RAM; built for faster links | experimental |
 

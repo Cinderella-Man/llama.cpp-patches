@@ -1,14 +1,17 @@
-# llama-outputs-cap: room for more layers or bigger prompt batches (experimental)
+# llama-outputs-cap: llama-bench measures what llama-server can run (experimental)
 
-**What you get:** for every prompt batch, llama.cpp sets aside room for one row of results (logits) per token. That
-room sits on the card that holds the model's output layer. With today's large vocabularies it takes gigabytes: 2 GB at
-2,048-token batches for Qwen3.8 (248K tokens). A chat reads only one row per answer. With `LLAMA_N_OUTPUTS_MAX=64` the
-room shrinks to 64 rows, and the freed memory holds more layers or bigger batches. RTX 3080 alone, with the rest of
-Qwen3.8-27B in system RAM: prompts 625 → 882 tokens per second, generation 6.6 → 7.9.
+**What you get:** `llama-bench` numbers that match what fits in `llama-server`. For every prompt batch, `llama-bench`
+(and `llama-completion`) set aside room for one row of results (logits) per token, on the card that holds the model's
+output layer. With today's large vocabularies that is gigabytes: 2 GB at 2,048-token batches for Qwen3.8 (248K
+tokens). `llama-server` and `llama-cli` already set aside one row per chat, so they fit more layers or bigger batches
+than `llama-bench` says. With `LLAMA_N_OUTPUTS_MAX=64` the other tools set aside 64 rows too. RTX 3080 alone, with the
+rest of Qwen3.8-27B in system RAM, in `llama-bench`: prompts 625 → 882 tokens per second, generation 6.6 → 7.9, which
+is what `llama-server` can run anyway.
 
-**For:** a model that doesn't fit your card (the rest in system RAM, or on a second card), with big prompt batches
-(`-ub 2048` or more). Use it with `llama-server`, `llama-cli` and `llama-bench`. It does not work with
-`llama-perplexity`, which needs every row; with the cap set, `llama-perplexity` stops with a message. Any backend.
+**For:** measuring a model that doesn't fit your card (the rest in system RAM, or on a second card) with big prompt
+batches (`-ub 2048` or more), or running it with `llama-completion`. You don't need it for `llama-server` or
+`llama-cli`. It does not work with `llama-perplexity`, which needs every row; with the cap set, `llama-perplexity`
+stops with a message. Any backend.
 
 **Needs:** nothing else. Nothing changes until you set `LLAMA_N_OUTPUTS_MAX`.
 
@@ -30,19 +33,18 @@ memory before:
 |---|---|---|
 | `-ub 2048` | 859 | 24.6 |
 | `LLAMA_N_OUTPUTS_MAX=64`, `-ub 4096` | 1,089 | 24.7 |
-| `llama-server -c 32768 -np 1`, a 3,301-token prompt, `-ub 2048` | 704-719 | 21.4-22.1 |
-| `llama-server -c 16384 -np 1`, `LLAMA_N_OUTPUTS_MAX=64 -b 4096 -ub 4096` | 930-953 | 21.7-22.1 |
 
-With a 32K context the RTX 3080 had no room left for batches above 2,048 tokens, with or without the cap.
+`llama-server` (no cap needed), a 3,301-token prompt: 704-719 at `-c 32768 -ub 2048`, 930-953 at
+`-c 16384 -b 4096 -ub 4096`. With a 32K context the RTX 3080 had no room left for 4,096-token batches.
 
 ## Use it
 
 ```bash
-LLAMA_N_OUTPUTS_MAX=64 build/bin/llama-server -m model.gguf -ngl 99 -b 4096 -ub 4096 -c 16384 -np 1
+LLAMA_N_OUTPUTS_MAX=64 build/bin/llama-bench -m model.gguf -ngl 48 -b 4096 -ub 4096 -p 4096
 ```
 
-Expected in the log: `LLAMA_N_OUTPUTS_MAX: at most 64 outputs per batch`. The number must be at least the server's
-parallel slots (`-np`); 64 leaves room for speculative decoding. Then raise `-ngl` or `-ub` until the card is full.
+Expected in the log with `-v`: `LLAMA_N_OUTPUTS_MAX: at most 64 outputs per batch`. Then raise `-ngl` or `-ub` until
+the card is full; `llama-server` with the same `-ngl`, `-b` and `-ub` fits too.
 
 One catch: CUDA's scratch memory for big batches is not part of llama.cpp's plan. A batch size that loads can still
 stop on the first long prompt with `CUDA error: out of memory` (in `ggml_cuda_pool`). If that happens, use a smaller

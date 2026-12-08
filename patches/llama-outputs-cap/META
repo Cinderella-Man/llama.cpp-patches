@@ -1,4 +1,4 @@
-summary="Plan a few rows of logits per batch instead of one per token: frees up to GBs of video memory for bigger prompt batches or more layers"
+summary="llama-bench (and llama-completion) plan as few rows of logits as llama-server does: frees GBs at big prompt batches, so the benchmark shows what the server can run"
 backend="any"
 status="experimental"
 depends=""

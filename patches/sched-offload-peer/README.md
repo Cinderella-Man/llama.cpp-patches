@@ -4,14 +4,14 @@
 slow down. The fast card does the prompt work for the second card's layers too, while generation keeps the second
 card's speed advantage. RTX 3080 + Radeon RX 470: prompts 197 → 859 tokens per second with generation unchanged at
 24.6, and 1,089 with 4,096-token batches. That beats the RTX 3080 alone at both: at its best it gets 882 prompt / 7.9
-generation (set up for prompts, with the same help for big batches) or 433 / 10.9 (set up for generation).
+generation (set up for prompts, as llama-server can run it) or 433 / 10.9 (set up for generation).
 
 **For:** layer split (the default `-sm layer`) across a fast card and a slower one that holds the layers that don't
 fit the fast card. Mixed vendors work (CUDA + Vulkan). Any model; measured on Qwen3.8-27B.
 
 **Needs:** [llama-outputs-cap](../llama-outputs-cap), which `apply.sh` adds (it changes nothing until you set
-`LLAMA_N_OUTPUTS_MAX`; it makes room for 4,096-token batches). Off until you set `GGML_SCHED_OFFLOAD_PEER=1`. Prompt
-batches of 2,048 tokens or more (`-b 2048 -ub 2048`).
+`LLAMA_N_OUTPUTS_MAX`; `llama-bench` needs it at 4,096-token batches, `llama-server` doesn't). Off until you set
+`GGML_SCHED_OFFLOAD_PEER=1`. Prompt batches of 2,048 tokens or more (`-b 2048 -ub 2048`).
 
 Why this helps: generation reads every weight once per token, so each card reading its own layers from its own memory
 is fastest, and a spare card's memory beats system RAM by far (the RX 470 at ~211 GB/s against dual-channel DDR4's
@@ -28,7 +28,7 @@ RTX 3080 12 GB (PCIe 3.0 x4 chipset slot) + Radeon RX 470 4 GB, Ryzen 9 3900X, 8
 |---|---|---|---|
 | RTX 3080 alone, 55 layers (the rest on the CPU), set up for generation | out of memory at this batch size | 433 | 10.9 |
 | RTX 3080 alone, 44 layers, set up for prompts | 625 | | 6.6 |
-| RTX 3080 alone, 52 layers, `LLAMA_N_OUTPUTS_MAX=64` | 789 | | 9.4 |
+| RTX 3080 alone, 52 layers, `LLAMA_N_OUTPUTS_MAX=64` (as llama-server can run it) | 789 | | 9.4 |
 | both cards | 197 | 203 | 24.6 |
 | **both cards, `GGML_SCHED_OFFLOAD_PEER=1`** | **859** | 361 | **24.3-24.7** |
 
@@ -60,7 +60,7 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
 With a shorter context there is room for 4,096-token batches:
 
 ```bash
-LLAMA_N_OUTPUTS_MAX=64 GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
+GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
   -dev CUDA0,Vulkan0 -ts 4,1 -b 4096 -ub 4096 -c 16384 -ctk q8_0 -ctv q8_0 -np 1
 ```
 
@@ -71,8 +71,9 @@ LLAMA_N_OUTPUTS_MAX=64 GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model
   left (`cudaMalloc failed: out of memory` at start).
 - `-b 2048 -ub 2048`: the weights are copied once per batch, so bigger batches pay most. At 512-token batches prompts
   still gain (203 → 361), but the RTX 3080 alone set up for prompts is faster there.
-- `LLAMA_N_OUTPUTS_MAX=64` (from llama-outputs-cap): llama.cpp otherwise sets aside room for 4 GB of results on the
-  slower card at 4,096-token batches. With a 32K context the 12 GB card had no room for 4,096-token batches.
+- With a 32K context the 12 GB card had no room for 4,096-token batches. To measure them with `llama-bench`, set
+  `LLAMA_N_OUTPUTS_MAX=64` (llama-outputs-cap): `llama-bench` otherwise sets aside 4 GB for results on the slower card,
+  which `llama-server` doesn't.
 
 Measured with llama-server (a 3,301-token prompt, one chat): the first line read it at 704-719 tokens per second and
 answered at 21.4-22.1; the second at 930-953 and 21.7-22.1. The RTX 3080 alone with the second line's settings (46
