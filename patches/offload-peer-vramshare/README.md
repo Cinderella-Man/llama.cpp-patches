@@ -35,7 +35,8 @@ was identical in every arm.
 ```bash
 sudo insmod amdgpu_nv_peer.ko          # from VRAMShare, once per boot
 GGML_SCHED_OFFLOAD_PEER=1 GGML_VK_EXPORT_BUFFERS=1 GGML_SCHED_OFFLOAD_PEER_VRAMSHARE=1 GGML_SCHED_OFFLOAD_PEER_OVERLAP=1 \
-  build/bin/llama-server -m model.gguf -ngl 99 -dev CUDA0,Vulkan0 -ts 4,1 -b 2048 -ub 2048
+  build/bin/llama-server -m model.gguf -ngl 99 -dev CUDA0,Vulkan0 -ts 4,1 -b 2048 -ub 2048 \
+  -c 32768 -ctk q8_0 -ctv q8_0 -np 1
 ```
 
 - `GGML_VK_EXPORT_BUFFERS=1`: the Vulkan device allocates its buffers as dma-bufs, so the NVIDIA card can map them.

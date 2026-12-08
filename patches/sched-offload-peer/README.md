@@ -45,14 +45,20 @@ prompts 613.
 
 ```bash
 GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
-  -dev CUDA0,Vulkan0 -ts 4,1 -b 2048 -ub 2048
+  -dev CUDA0,Vulkan0 -ts 4,1 -b 2048 -ub 2048 -c 32768 -ctk q8_0 -ctv q8_0 -np 1
 ```
 
 - `-dev` names the fast card first. `build/bin/llama-server --list-devices` shows the names on your machine.
 - `-ts` splits the layers. Give the slower card what doesn't fit the fast one, and leave the fast card about 1 GB free
   for its working memory.
+- `-np 1`: one chat at a time. llama-server's default of several needs more working memory than the 12 GB card had
+  left (`cudaMalloc failed: out of memory` at start).
 - `-b 2048 -ub 2048`: the weights are copied once per batch, so bigger batches pay most. At 512-token batches prompts
   still gain (204 → 346), but the RTX 3080 alone set up for prompts is faster there.
+
+Checked as a reader would (fresh clones of llama.cpp master `aa16847d7` and this repository, `apply.sh`, CUDA + Vulkan
+build): llama-bench 725 / 24.7; llama-server with the line above, a 2,421-token prompt at 521 tokens/s (a full batch
+and a small one, which still pays the copy), generation 21.5-21.9.
 
 ## Limits
 
