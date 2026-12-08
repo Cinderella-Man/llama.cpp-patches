@@ -1,0 +1,27 @@
+# PyTorch (ROCm) for gfx803
+
+PyTorch's ROCm build compiled for Polaris cards (gfx803): the right wave size, and int8 matrix products without hipBLASLt.
+
+**Source:** the patches of [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803) at `8fdcf7b` (2026-10-06), author Schaka; under the license of the project they change. Each patch file keeps its author's header with the reason and the evidence.
+
+**Tested on:** ROCm/pytorch `d70fd61bab71` (release/2.14) ([BASE](BASE)).
+
+**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+
+| Patch | What it fixes (from its header) |
+|---|---|
+| `gfx803-c10-warp-size-wave64` | PyTorch baked a warp size of 32 into gfx803 kernels; Polaris is wave64-only |
+| `gfx803-int8-gemm-rocblas` | `torch._int_mm` always failed on gfx803 (hipBLASLt only); falls back to rocBLAS where hipBLASLt has no kernels |
+
+## Changed here
+
+- `gfx803-c10-warp-size-wave64`: regenerated against the pinned commit with both changes. The source version declared 11 lines in a 16-line hunk, so `patch` applied only the `C10_WARP_SIZE_INTERNAL()` change and dropped the `C10_WARP_SIZE_LOWER/UPPER_BOUND` one, while its check still passed.
+
+## Apply
+
+```bash
+bash patches/apply-gfx803-c10-warp-size-wave64.sh ~/pytorch
+bash patches/apply-gfx803-int8-gemm-rocblas.sh ~/pytorch
+```
+
+Then build with `PYTORCH_ROCM_ARCH=gfx803`.

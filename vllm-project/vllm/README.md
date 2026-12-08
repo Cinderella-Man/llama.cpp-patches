@@ -1,0 +1,26 @@
+# vLLM for gfx803
+
+vLLM 0.29.0 on Polaris cards (gfx803), fp16 only (gfx803 has no bf16): its own GEMV/GEMM and decode-attention kernels and the routing to them.
+
+**Source:** the patches of [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803) at `8fdcf7b` (2026-10-06), author Schaka; under the license of the project they change. Each patch file keeps its author's header with the reason and the evidence.
+
+**Tested on:** vllm-project/vllm `v0.29.0` (`98dff2a`) ([BASE](BASE)).
+
+**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+
+| Patch | What it fixes (from its header) |
+|---|---|
+| `0001-vllm-gfx803-...` | the changes of the source repository's vendored vLLM tree against v0.29.0 (20 files: 3 HIP kernels in `vllm/gfx803_kernels`, 4 new Python files, 11 changed files, the `.gitignore` line that keeps the kernels tracked); docs, tests and line-ending-only changes left out |
+
+## Changed here
+
+- The worker's forced exit 5 s after its parent dies (`multiproc_executor.py`) runs only on gfx803; the source forced it on every platform, NVIDIA included.
+
+## Apply
+
+```bash
+git -C ~/vllm switch --detach v0.29.0
+git -C ~/vllm am --3way $PWD/patches/*.patch
+```
+
+Then build with `PYTORCH_ROCM_ARCH=gfx803` and compile the three kernels in `vllm/gfx803_kernels` with `hipcc --offload-arch=gfx803 -O3 -shared -fPIC` next to their loaders (the source repository's `scripts/build/vllm.sh` shows the names).

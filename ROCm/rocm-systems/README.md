@@ -1,0 +1,36 @@
+# ROCm runtime (ROCr, CLR) for gfx803
+
+Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-590), which AMD's own builds reject.
+
+**Source:** the patches of [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803) at `8fdcf7b` (2026-10-06), author Schaka; under the license of the project they change. Each patch file keeps its author's header with the reason and the evidence.
+
+**Tested on:** ROCm/rocm-systems `7da43026e4f2` (release/therock-10.1) ([BASE](BASE)).
+
+**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+
+| Patch | What it fixes (from its header) |
+|---|---|
+| `hsa-agent-rejects-legacy-doorbell` | HSA creates no agent for gfx803: accept the legacy doorbell types and their dispatch protocol |
+| `opencl-gfx8-hardcoded-rejection` | a hardcoded rejection of every GFX8 device in CLR, and an image-query failure that disabled the device |
+| `sdma-doorbell-missing-sfence` | the SDMA queue's doorbell store had no store fence before it (the AQL queue's has one) |
+| `va-reuse-defer` | freed GPU virtual addresses reused at once while the GPU may still touch them; frees are deferred (every GPU; freed memory is held up to 256 frees / 1 GiB) |
+| `va-reuse-defer-mapping` | follow-on to va-reuse-defer: keep deferred objects mapped |
+| `va-reuse-defer-noremap` | undoes va-reuse-defer-mapping's re-map, which handed out addresses still mapped in the kernel |
+| `pinned-release-system-scope` | pinned memory unlocked before the copy shader's writes left L2: a system-scope barrier first |
+| `graph-replay-batch-chunk-deadlock` | HIP graph replay chunks larger than the hardware queue deadlocked |
+| `d2h-staged-copy` | device-to-host copies into pinned/registered host memory go through a staging buffer instead of the copy engine (every GPU) |
+| `d2h-null-dsthost` | the staged path wrote to address 0 for host-accessible device allocations |
+| `aql-ring-queue-full-workaround` | restores the GFX7/8 double-mapped AQL ring that tells a full queue from an empty one |
+| `gfx803-tc-invalidate-acquire-mem` | GFX7/8 ignore the AQL fence-scope bits: an explicit cache invalidate at command boundaries |
+
+## Changed here
+
+- `d2h-null-dsthost`: the destination pointer adds the copy's destination offset (`realDstOrigin.c[0]`). The source version passed the buffer's start, so a device-to-host copy into host-accessible memory at a non-zero offset landed at offset 0. The driver's check string follows.
+
+## Apply
+
+Each `patches/<name>.sh` applies its patch to a rocm-systems checkout and checks a marker; run them in [series](series) order:
+
+```bash
+for p in $(cat series); do sh patches/$p.sh ~/rocm-systems; done
+```
