@@ -27,6 +27,22 @@ Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-5
 
 - `d2h-null-dsthost`: the destination pointer adds the copy's destination offset (`realDstOrigin.c[0]`). The source version passed the buffer's start, so a device-to-host copy into host-accessible memory at a non-zero offset landed at offset 0. The driver's check string follows.
 
+## Next: ROCm 10.2
+
+[next/](next) holds the same set ported to rocm-systems `43fa692e568e` (release/therock-10.2), with its own
+[BASE](next/BASE) and [series](next/series); the drivers are unchanged. All 11 apply there (checked 2026-12-08);
+not yet built or run.
+
+- `graph-replay-batch-chunk-deadlock` is dropped: 10.2 clamps the chunk to the ring itself
+  (`std::min<size_t>(DEBUG_HIP_GRAPH_BATCH_SIZE, sw_queue_size)`).
+- `va-reuse-defer`: 10.2 split the release into a locked helper and added `fmm_retire_stale_userptrs()`. The
+  deferral moved into the helper; SVM-backed paged host memory (new in 10.2, no BO) and user-pointer
+  registrations are released at once, as upstream does. The 10.1 version deferred user pointers too.
+- `aql-ring-queue-full-workaround`: the double map is added to 10.2's new `AllocateNonPaged` ring allocation.
+- `gfx803-tc-invalidate-acquire-mem`: 10.2 removed `WaitForQueueSlot()` (slot reservation now waits for room)
+  and turned the pending-dispatch flag into a state flag; the fence follows both.
+- The other seven merge unchanged.
+
 ## Apply
 
 Each `patches/<name>.sh` applies its patch to a rocm-systems checkout and checks a marker; run them in [series](series) order:

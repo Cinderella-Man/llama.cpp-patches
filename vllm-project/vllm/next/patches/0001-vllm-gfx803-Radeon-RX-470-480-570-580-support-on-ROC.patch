@@ -1,0 +1,2442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Schaka (rocm-gfx803), extracted by Cinderella-Man/patches"
+ <noreply@github.com>
+Date: Tue, 8 Dec 2026 22:08:34 +0100
+Subject: [PATCH] vllm: gfx803 (Radeon RX 470/480/570/580) support on ROCm,
+ from Schaka/rocm-gfx803
+
+The changes of Schaka/rocm-gfx803 at 8fdcf7b (its vllm/ tree against vLLM v0.29.0): gfx803 GEMV/GEMM and
+split-KV decode attention kernels (vllm/gfx803_kernels, loaded through ctypes), their routing in
+model_executor/layers/utils.py and the attention ops, the ROCm platform's gfx803 detection and dtype limits
+(fp16 only), and the asm-free fp16 paths in csrc for gfx8. Docs, tests and line-ending-only changes left out.
+
+Changed in Cinderella-Man/patches: the worker's forced exit 5 s after its parent dies (multiproc_executor.py)
+runs only on gfx803; the fork forced it on every platform.
+
+Ported to v0.35.0 in Cinderella-Man/patches (2026-12-08): four conflicts. CMakeLists.txt: upstream's longer
+HIP_SUPPORTED_ARCHS list with gfx803 in front. model_executor/layers/utils.py: upstream's batch-invariant branch
+and import, plus on_gfx803. chunked_prefill_paged_decode.py: upstream's new INTERLEAVED_V_PACK_FACTOR argument,
+and gfx803's launch settings merged with upstream's RDNA ones (each is empty off its own arch). prefix_prefill.py:
+upstream now always uses a 128x64 tile (no power-of-two branch); the shrink to 32x32 on parts with at most 64 KiB
+of shared memory per block stays after it. Not yet built or run on a gfx803 card.
+---
+ .gitignore                                    |   5 +
+ CMakeLists.txt                                |  15 +-
+ csrc/core/vec_dtypes/dtype_float16.cuh        |  21 +-
+ csrc/rocm/quickreduce/base.h                  |  89 ++--
+ csrc/rocm/quickreduce/quick_reduce_impl.cuh   |   8 +-
+ vllm/gfx803_kernels/gfx803_attn_split.hip     | 201 ++++++++
+ vllm/gfx803_kernels/gfx803_gemm_lib.hip       | 175 +++++++
+ vllm/gfx803_kernels/gfx803_gemv_m.hip         | 240 +++++++++
+ vllm/model_executor/layers/.gitignore         |   1 +
+ vllm/model_executor/layers/gfx803_gemv.py     | 248 ++++++++++
+ vllm/model_executor/layers/gfx803_gemv_m.py   | 139 ++++++
+ .../layers/gfx803_prefill_gemm.py             | 151 ++++++
+ vllm/model_executor/layers/utils.py           |  82 +++-
+ vllm/platforms/rocm.py                        |  31 +-
+ .../ops/chunked_prefill_paged_decode.py       |  73 ++-
+ vllm/v1/attention/ops/gfx803_split_attn.py    | 456 ++++++++++++++++++
+ vllm/v1/attention/ops/prefix_prefill.py       |  22 +-
+ .../attention/ops/triton_decode_attention.py  |  28 +-
+ .../attention/ops/triton_unified_attention.py |  13 +-
+ vllm/v1/executor/multiproc_executor.py        |  17 +
+ 20 files changed, 1955 insertions(+), 60 deletions(-)
+ create mode 100644 vllm/gfx803_kernels/gfx803_attn_split.hip
+ create mode 100644 vllm/gfx803_kernels/gfx803_gemm_lib.hip
+ create mode 100644 vllm/gfx803_kernels/gfx803_gemv_m.hip
+ create mode 100644 vllm/model_executor/layers/.gitignore
+ create mode 100644 vllm/model_executor/layers/gfx803_gemv.py
+ create mode 100644 vllm/model_executor/layers/gfx803_gemv_m.py
+ create mode 100644 vllm/model_executor/layers/gfx803_prefill_gemm.py
+ create mode 100644 vllm/v1/attention/ops/gfx803_split_attn.py
+
+diff --git a/.gitignore b/.gitignore
+index a3c2e8d..1ed8017 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -232,6 +232,11 @@ _build/
+ *_hip*
+ hip_compat.h
+ 
++# The gfx803 kernels are the opposite of the rule above: hand-written HIP with
++# no .cu original to hipify from, so they are tracked. Whitelisted here rather
++# than force-added one file at a time.
++!/vllm/gfx803_kernels/*.hip
++
+ # Benchmark dataset
+ benchmarks/**/*.json
+ 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fd8a3ae..51ce60d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -52,7 +52,7 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)
+ set(PYTHON_SUPPORTED_VERSIONS "3.11" "3.12" "3.13" "3.14")
+ 
+ # Supported AMD GPU architectures.
+-set(HIP_SUPPORTED_ARCHS "gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1200;gfx1201")
++set(HIP_SUPPORTED_ARCHS "gfx803;gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1200;gfx1201")
+ 
+ # ROCm installation prefix. Default to /opt/rocm but allow override via
+ # -DROCM_PATH=/your/rocm/path when invoking cmake.
+@@ -527,6 +527,19 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+     endif()
+   endif()
+ 
++  if(VLLM_GPU_LANG STREQUAL "HIP")
++    # -O2 on this one translation unit for gfx803 costs far more build time
++    # than the file can justify: it was still running after seven minutes with
++    # over 20 GB resident, where the same file at -O1 takes 9 seconds, and at
++    # -O2 for gfx906 it also takes 9 seconds. A longer timeout may well
++    # finish it, but no gfx803 build should pay that. Optimization level only;
++    # the kernel's logic is untouched. This is the hipified path, which is
++    # what the target actually compiles.
++    set_source_files_properties(
++      "${CMAKE_CURRENT_BINARY_DIR}/csrc/libtorch_stable/custom_all_gather_reduce_scatter.hip"
++      PROPERTIES COMPILE_FLAGS "-O1")
++  endif()
++
+   if(VLLM_GPU_LANG STREQUAL "CUDA" AND
+      DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+      CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+diff --git a/csrc/core/vec_dtypes/dtype_float16.cuh b/csrc/core/vec_dtypes/dtype_float16.cuh
+index 6883d52..c533713 100644
+--- a/csrc/core/vec_dtypes/dtype_float16.cuh
++++ b/csrc/core/vec_dtypes/dtype_float16.cuh
+@@ -162,7 +162,11 @@ inline __device__ uint32_t add(uint32_t a, uint32_t b) {
+ #ifndef USE_ROCM
+   asm volatile("add.f16x2 %0, %1, %2;\n" : "=r"(c) : "r"(a), "r"(b));
+ #else
+-  asm volatile("v_pk_add_f16 %0, %1, %2;\n" : "=v"(c) : "v"(a), "v"(b));
++  __half2 ha, hb;
++  ha = *reinterpret_cast<__half2*>(&a);
++  hb = *reinterpret_cast<__half2*>(&b);
++  __half2 hc = __hadd2(ha, hb);
++  c = *reinterpret_cast<uint32_t*>(&hc);
+ #endif
+   return c;
+ }
+@@ -222,7 +226,11 @@ inline __device__ uint32_t mul(uint32_t a, uint32_t b) {
+ #ifndef USE_ROCM
+   asm volatile("mul.f16x2 %0, %1, %2;\n" : "=r"(c) : "r"(a), "r"(b));
+ #else
+-  asm volatile("v_pk_mul_f16 %0, %1, %2;\n" : "=v"(c) : "v"(a), "v"(b));
++  __half2 ha, hb;
++  ha = *reinterpret_cast<__half2*>(&a);
++  hb = *reinterpret_cast<__half2*>(&b);
++  __half2 hc = __hmul2(ha, hb);
++  c = *reinterpret_cast<uint32_t*>(&hc);
+ #endif
+   return c;
+ }
+@@ -335,9 +343,12 @@ inline __device__ uint32_t fma(uint32_t a, uint32_t b, uint32_t c) {
+                : "=r"(d)
+                : "r"(a), "r"(b), "r"(c));
+ #else
+-  asm volatile("v_pk_fma_f16 %0, %1, %2, %3;\n"
+-               : "=v"(d)
+-               : "v"(a), "v"(b), "v"(c));
++  __half2 ha, hb, hc;
++  ha = *reinterpret_cast<__half2*>(&a);
++  hb = *reinterpret_cast<__half2*>(&b);
++  hc = *reinterpret_cast<__half2*>(&c);
++  __half2 hd = __hfma2(ha, hb, hc);
++  d = *reinterpret_cast<uint32_t*>(&hd);
+ #endif
+   return d;
+ }
+diff --git a/csrc/rocm/quickreduce/base.h b/csrc/rocm/quickreduce/base.h
+index f330ed4..ca049bd 100644
+--- a/csrc/rocm/quickreduce/base.h
++++ b/csrc/rocm/quickreduce/base.h
+@@ -111,6 +111,10 @@ union bf162_int_union {
+   int i;
+   nv_bfloat162 bf2;
+ };
++union half2_int_union {
++  int i;
++  __half2 h2;
++};
+ 
+ template <typename T>
+ __quickreduce_device_inline__ void packed_assign_add(int32x4_t* A,
+@@ -119,21 +123,14 @@ __quickreduce_device_inline__ void packed_assign_add(int32x4_t* A,
+ template <>
+ __quickreduce_device_inline__ void packed_assign_add<half>(int32x4_t* A,
+                                                            int32x4_t* B) {
+-  int32x4_t& tR_fragment = A[0];
+-  int32x4_t& tA_fragment = B[0];
+-
+-  asm volatile("v_pk_add_f16 %0, %1, %2"
+-               : "=v"(tR_fragment[0])
+-               : "v"(tR_fragment[0]), "v"(tA_fragment[0]));
+-  asm volatile("v_pk_add_f16 %0, %1, %2"
+-               : "=v"(tR_fragment[1])
+-               : "v"(tR_fragment[1]), "v"(tA_fragment[1]));
+-  asm volatile("v_pk_add_f16 %0, %1, %2"
+-               : "=v"(tR_fragment[2])
+-               : "v"(tR_fragment[2]), "v"(tA_fragment[2]));
+-  asm volatile("v_pk_add_f16 %0, %1, %2"
+-               : "=v"(tR_fragment[3])
+-               : "v"(tR_fragment[3]), "v"(tA_fragment[3]));
++  
++  __half2* tA = reinterpret_cast<__half2*>(A);
++  __half2* tB = reinterpret_cast<__half2*>(B);
++#pragma unroll
++  for (int i = 0; i < 4; i++) {
++    tA[i] = __hadd2(tA[i], tB[i]);
++  }
++
+ }
+ 
+ template <>
+@@ -152,9 +149,13 @@ __quickreduce_device_inline__ int packed_max(int a, int b);
+ 
+ template <>
+ __quickreduce_device_inline__ int packed_max<half>(int a, int b) {
+-  int result;
+-  asm volatile("v_pk_max_f16 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+-  return result;
++  
++  half2_int_union A, B, R;
++  A.i = a;
++  B.i = b;
++  R.h2 = __halves2half2(__hmax(A.h2.x, B.h2.x), __hmax(A.h2.y, B.h2.y));
++  return R.i;
++
+ }
+ 
+ template <>
+@@ -171,9 +172,13 @@ __quickreduce_device_inline__ int packed_min(int a, int b);
+ 
+ template <>
+ __quickreduce_device_inline__ int packed_min<half>(int a, int b) {
+-  int result;
+-  asm volatile("v_pk_min_f16 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+-  return result;
++  
++  half2_int_union A, B, R;
++  A.i = a;
++  B.i = b;
++  R.h2 = __halves2half2(__hmin(A.h2.x, B.h2.x), __hmin(A.h2.y, B.h2.y));
++  return R.i;
++
+ }
+ 
+ template <>
+@@ -216,9 +221,13 @@ __quickreduce_device_inline__ int packed_add(int a, int b);
+ 
+ template <>
+ __quickreduce_device_inline__ int packed_add<half>(int a, int b) {
+-  int result;
+-  asm volatile("v_pk_add_f16 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+-  return result;
++  
++  half2_int_union A, B, R;
++  A.i = a;
++  B.i = b;
++  R.h2 = __hadd2(A.h2, B.h2);
++  return R.i;
++
+ }
+ 
+ template <>
+@@ -232,9 +241,13 @@ __quickreduce_device_inline__ int packed_add<nv_bfloat16>(int a, int b) {
+ 
+ template <>
+ __quickreduce_device_inline__ int packed_add<int16_t>(int a, int b) {
+-  int result;
+-  asm volatile("v_pk_add_i16 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+-  return result;
++  
++  // v_pk_add_i16 is gfx906+; scalar lane-wise add is portable and codegens
++  // to the packed instruction on archs that have it.
++  int32_t lo = (int16_t)(a & 0xFFFF) + (int16_t)(b & 0xFFFF);
++  int32_t hi = (int16_t)(a >> 16) + (int16_t)(b >> 16);
++  return (hi << 16) | (lo & 0xFFFF);
++
+ }
+ 
+ template <typename T>
+@@ -242,13 +255,13 @@ __quickreduce_device_inline__ int packed_sub(int a, int b);
+ 
+ template <>
+ __quickreduce_device_inline__ int packed_sub<half>(int a, int b) {
+-  int result;
++  
++  half2_int_union A, B, R;
++  A.i = a;
++  B.i = b;
++  R.h2 = __hsub2(A.h2, B.h2);
++  return R.i;
+ 
+-  // MI300 lacks packed fp16 sub instruction. So we do -1 * min + max
+-  asm volatile("v_pk_fma_f16 %0, %1, %2 %3"
+-               : "=v"(result)
+-               : "v"(kNegOne), "v"(b), "v"(a));
+-  return result;
+ }
+ 
+ template <>
+@@ -265,9 +278,13 @@ __quickreduce_device_inline__ int packed_mul(int a, int b);
+ 
+ template <>
+ __quickreduce_device_inline__ int packed_mul<half>(int a, int b) {
+-  int result;
+-  asm volatile("v_pk_mul_f16 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+-  return result;
++  
++  half2_int_union A, B, R;
++  A.i = a;
++  B.i = b;
++  R.h2 = __hmul2(A.h2, B.h2);
++  return R.i;
++
+ }
+ 
+ template <>
+diff --git a/csrc/rocm/quickreduce/quick_reduce_impl.cuh b/csrc/rocm/quickreduce/quick_reduce_impl.cuh
+index e9586e4..12d2327 100644
+--- a/csrc/rocm/quickreduce/quick_reduce_impl.cuh
++++ b/csrc/rocm/quickreduce/quick_reduce_impl.cuh
+@@ -518,9 +518,11 @@ struct CodecQ6 : public CodecBase {
+           q2w >>= 4;
+           if constexpr (std::is_same<T, half>::value) {
+             int32_t q6 = q4 | (q2 << 4) | kHalf2_1024;
+-            asm volatile("v_pk_add_f16 %0, %1, %2"
+-                         : "=v"(w[i])
+-                         : "v"(q6), "v"(kHalf2_1056));
++            half2_int_union A, B, R;
++            A.i = q6;
++            B.i = kHalf2_1056;
++            R.h2 = __hadd2(A.h2, B.h2);
++            w[i] = R.i;
+           } else {
+             int32_t int16_2 = q4 | (q2 << 4);
+             int16_t low = static_cast<int16_t>(int16_2 & 0xFFFF);
+diff --git a/vllm/gfx803_kernels/gfx803_attn_split.hip b/vllm/gfx803_kernels/gfx803_attn_split.hip
+new file mode 100644
+index 0000000..73738e4
+--- /dev/null
++++ b/vllm/gfx803_kernels/gfx803_attn_split.hip
+@@ -0,0 +1,201 @@
++// gfx803 split-KV decode-attention, hand-written HIP replacement for
++// kernel_paged_attention_2d_split (gfx803_split_attn.py). That Triton
++// kernel measured 256/256 VGPR + 637 spilled registers at this model's
++// HEAD_SIZE_PADDED=256 (pulled straight from ~/.triton/cache's .amdgcn) --
++// Triton materializes a full [num_queries_per_kv_padded, HEAD_SIZE_PADDED]
++// K/V tile and accumulator per iteration with no way to chunk it (no list
++// comprehensions, no tensor slicing, no loop-carried tensor collections in
++// Triton's frontend -- all three tried and rejected before writing this).
++//
++// Design: one wavefront (64 lanes) per query row, one row per
++// num_queries_per_kv (no padding to 16 the way Triton's tl.dot needed --
++// this kernel has no such minimum-tile constraint, so it only launches as
++// many wavefronts as there are real query heads per kv head). Each lane
++// owns head_size/64 elements of the row; K*Q dot product per KV token is
++// a wavefront-local __shfl_xor butterfly reduction, done one token at a
++// time so no full-width K/V tile or accumulator is ever materialized --
++// per-thread state is just a few floats (acc[ELEMS], M, L), independent
++// of BLOCK_SIZE or NUM_KV_SPLITS. Different wavefronts (rows) never
++// share state, so there is no shared memory and no __syncthreads anywhere
++// in this kernel.
++//
++// Output buffer layout (partial_out/m/l) and the slot_idx addressing
++// formula are kept byte-identical to the Triton kernel's so the existing,
++// already-verified kernel_paged_attention_2d_reduce can be reused
++// unchanged -- only the split kernel itself is replaced.
++
++#include <hip/hip_runtime.h>
++#include <hip/hip_fp16.h>
++#include <math.h>
++
++#define WARP_SIZE 64
++#define MAX_ELEMS_PER_THREAD 4  // this model: head_size_padded=256, 256/64=4
++
++__device__ __forceinline__ float h2f(__half v) { return __half2float(v); }
++
++extern "C" __global__ void __launch_bounds__(256, 4) gfx803_attn_split_kernel(
++    float* __restrict__ partial_out,        // [n, head_size_padded]
++    float* __restrict__ partial_m,          // [n]
++    float* __restrict__ partial_l,          // [n]
++    const __half* __restrict__ query,       // [num_tokens, num_query_heads, head_size]
++    const __half* __restrict__ key_cache,   // [num_blks, num_kv_heads, head_size/x, blk_size, x]
++    const __half* __restrict__ value_cache, // [num_blks, num_kv_heads, head_size, blk_size]
++    const int* __restrict__ block_tables,   // [num_seqs, max_num_blocks_per_seq]
++    const int* __restrict__ seq_lens,       // [num_seqs]
++    float scale,
++    int num_query_heads,
++    int num_queries_per_kv,
++    int num_queries_per_kv_padded,
++    int block_table_stride,
++    long long query_stride_0,
++    long long query_stride_1,
++    int physical_block_size,
++    int head_size,
++    int head_size_padded,
++    int x,
++    long long stride_k0, long long stride_k1, long long stride_k2,
++    long long stride_k3, long long stride_k4,
++    long long stride_v0, long long stride_v1, long long stride_v2,
++    long long stride_v3,
++    int num_kv_splits,
++    int head_slots
++) {
++    const int seq_idx = blockIdx.x;
++    const int kv_head_idx = blockIdx.y;
++    const int split_id = blockIdx.z;
++    const int row = threadIdx.y;   // 0 .. num_queries_per_kv-1 (real rows only)
++    const int lane = threadIdx.x;  // 0 .. 63
++
++    const int query_head_idx = kv_head_idx * num_queries_per_kv + row;
++    const bool head_valid = query_head_idx < num_query_heads;
++    const int slot_idx = kv_head_idx * num_queries_per_kv_padded + row;
++
++    const int seq_len = seq_lens[seq_idx];
++    const int tokens_per_split = (seq_len + num_kv_splits - 1) / num_kv_splits;
++    const int tok_start = split_id * tokens_per_split;
++    const int tok_end = min(tok_start + tokens_per_split, seq_len);
++
++    const int elems = (head_size_padded + WARP_SIZE - 1) / WARP_SIZE;
++
++    float acc[MAX_ELEMS_PER_THREAD];
++    #pragma unroll
++    for (int e = 0; e < MAX_ELEMS_PER_THREAD; e++) acc[e] = 0.0f;
++
++    float M = -INFINITY;
++    float L = 0.0f;
++
++    const long long query_base = (long long)seq_idx * query_stride_0
++                                + (long long)query_head_idx * query_stride_1;
++    const int block_table_base = seq_idx * block_table_stride;
++
++    for (int tok = tok_start; tok < tok_end; tok++) {
++        const int p_block_idx = block_tables[block_table_base + tok / physical_block_size];
++        const int internal_offset = tok % physical_block_size;
++
++        float partial = 0.0f;
++        #pragma unroll
++        for (int e = 0; e < MAX_ELEMS_PER_THREAD; e++) {
++            if (e >= elems) break;
++            const int d = lane + e * WARP_SIZE;
++            if (d < head_size) {
++                const float qv = head_valid ? h2f(query[query_base + d]) : 0.0f;
++                const long long k_off = (long long)p_block_idx * stride_k0
++                    + (long long)kv_head_idx * stride_k1
++                    + (long long)(d / x) * stride_k2
++                    + (long long)internal_offset * stride_k3
++                    + (long long)(d % x) * stride_k4;
++                partial += qv * h2f(key_cache[k_off]);
++            }
++        }
++        #pragma unroll
++        for (int offset = 32; offset >= 1; offset >>= 1) {
++            partial += __shfl_xor(partial, offset);
++        }
++        const float score = head_valid ? partial * scale : -INFINITY;
++
++        const float m_new = fmaxf(M, score);
++        const float p = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
++        const float alpha = (M == -INFINITY) ? 0.0f : expf(M - m_new);
++        L = L * alpha + p;
++        M = m_new;
++
++        #pragma unroll
++        for (int e = 0; e < MAX_ELEMS_PER_THREAD; e++) {
++            if (e >= elems) break;
++            const int d = lane + e * WARP_SIZE;
++            if (d < head_size) {
++                const long long v_off = (long long)p_block_idx * stride_v0
++                    + (long long)kv_head_idx * stride_v1
++                    + (long long)d * stride_v2
++                    + (long long)internal_offset * stride_v3;
++                acc[e] = acc[e] * alpha + p * h2f(value_cache[v_off]);
++            }
++        }
++    }
++
++    if (!head_valid) return;
++
++    const long long out_base = (long long)seq_idx * head_slots * num_kv_splits
++                              + (long long)slot_idx * num_kv_splits
++                              + split_id;
++    #pragma unroll
++    for (int e = 0; e < MAX_ELEMS_PER_THREAD; e++) {
++        if (e >= elems) break;
++        const int d = lane + e * WARP_SIZE;
++        if (d < head_size) {
++            partial_out[out_base * head_size_padded + d] = acc[e];
++        }
++    }
++    if (lane == 0) {
++        partial_m[out_base] = M;
++        partial_l[out_base] = L;
++    }
++}
++
++extern "C" {
++
++void gfx803_attn_split_launch(
++    void* partial_out, void* partial_m, void* partial_l,
++    const void* query, const void* key_cache, const void* value_cache,
++    const void* block_tables, const void* seq_lens,
++    float scale,
++    int num_seqs, int num_kv_heads, int num_query_heads,
++    int num_queries_per_kv, int num_queries_per_kv_padded,
++    int block_table_stride,
++    long long query_stride_0, long long query_stride_1,
++    int physical_block_size,
++    int head_size, int head_size_padded, int x,
++    long long stride_k0, long long stride_k1, long long stride_k2,
++    long long stride_k3, long long stride_k4,
++    long long stride_v0, long long stride_v1, long long stride_v2,
++    long long stride_v3,
++    int num_kv_splits, int head_slots,
++    void* stream
++) {
++    dim3 grid(num_seqs, num_kv_heads, num_kv_splits);
++    dim3 block(WARP_SIZE, num_queries_per_kv);
++    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
++
++    hipLaunchKernelGGL(
++        gfx803_attn_split_kernel, grid, block, 0, s,
++        reinterpret_cast<float*>(partial_out),
++        reinterpret_cast<float*>(partial_m),
++        reinterpret_cast<float*>(partial_l),
++        reinterpret_cast<const __half*>(query),
++        reinterpret_cast<const __half*>(key_cache),
++        reinterpret_cast<const __half*>(value_cache),
++        reinterpret_cast<const int*>(block_tables),
++        reinterpret_cast<const int*>(seq_lens),
++        scale,
++        num_query_heads, num_queries_per_kv, num_queries_per_kv_padded,
++        block_table_stride,
++        query_stride_0, query_stride_1,
++        physical_block_size,
++        head_size, head_size_padded, x,
++        stride_k0, stride_k1, stride_k2, stride_k3, stride_k4,
++        stride_v0, stride_v1, stride_v2, stride_v3,
++        num_kv_splits, head_slots
++    );
++}
++
++} // extern "C"
+diff --git a/vllm/gfx803_kernels/gfx803_gemm_lib.hip b/vllm/gfx803_kernels/gfx803_gemm_lib.hip
+new file mode 100644
+index 0000000..ba5c27f
+--- /dev/null
++++ b/vllm/gfx803_kernels/gfx803_gemm_lib.hip
+@@ -0,0 +1,175 @@
++// Shared-library entry point for gfx803_handwritten_gemm_v2_doublebuffer's
++// kernel -- same kernel, no benchmark/main() harness, exported as a plain
++// C function for ctypes. See NOTES.md and
++// patches/rocblas/gfx803_handwritten_gemm_v2_doublebuffer.hip for the full
++// investigation and derivation of every design choice below.
++#include <hip/hip_runtime.h>
++#include <hip/hip_fp16.h>
++
++#define BLOCK_M 64
++#define BLOCK_N 64
++#define BLOCK_K 16
++#define THREAD_M 4
++#define THREAD_N 4
++
++__device__ __forceinline__ float2 load_a_tile(const half* __restrict__ A, int M, int K, int block_row, int k0, int a_row, int a_chunk) {
++    int gr = block_row + a_row;
++    int gc = k0 + a_chunk * 4;
++    if (gr < M && gc + 3 < K) {
++        return *reinterpret_cast<const float2*>(&A[(size_t)gr * K + gc]);
++    }
++    half zeros[4] = {__float2half(0.f), __float2half(0.f), __float2half(0.f), __float2half(0.f)};
++    #pragma unroll
++    for (int e = 0; e < 4; e++) {
++        int kk = gc + e;
++        if (gr < M && kk < K) zeros[e] = A[(size_t)gr * K + kk];
++    }
++    return *reinterpret_cast<float2*>(zeros);
++}
++
++__device__ __forceinline__ float2 load_b_tile(const half* __restrict__ B, int K, int N, int block_col, int k0, int b_row, int b_chunk) {
++    int gr = k0 + b_row;
++    int gc = block_col + b_chunk * 4;
++    if (gr < K && gc + 3 < N) {
++        return *reinterpret_cast<const float2*>(&B[(size_t)gr * N + gc]);
++    }
++    half zeros[4] = {__float2half(0.f), __float2half(0.f), __float2half(0.f), __float2half(0.f)};
++    #pragma unroll
++    for (int e = 0; e < 4; e++) {
++        int nn = gc + e;
++        if (gr < K && nn < N) zeros[e] = B[(size_t)gr * N + nn];
++    }
++    return *reinterpret_cast<float2*>(zeros);
++}
++
++__global__ __launch_bounds__(256, 1) void gfx803_gemm_kernel(
++    const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C,
++    int M, int N, int K)
++{
++    __shared__ half As[2][BLOCK_K][BLOCK_M];
++    __shared__ half Bs[2][BLOCK_K][BLOCK_N];
++
++    int tx = threadIdx.x % (BLOCK_N / THREAD_N);
++    int ty = threadIdx.x / (BLOCK_N / THREAD_N);
++    int block_row = blockIdx.y * BLOCK_M;
++    int block_col = blockIdx.x * BLOCK_N;
++
++    float acc[THREAD_M][THREAD_N];
++    #pragma unroll
++    for (int i = 0; i < THREAD_M; i++)
++        #pragma unroll
++        for (int j = 0; j < THREAD_N; j++)
++            acc[i][j] = 0.0f;
++
++    int tid = threadIdx.x;
++    int a_row = tid / (BLOCK_K / 4);
++    int a_chunk = tid % (BLOCK_K / 4);
++    int b_row = tid / (BLOCK_N / 4);
++    int b_chunk = tid % (BLOCK_N / 4);
++
++    {
++        float2 av = load_a_tile(A, M, K, block_row, 0, a_row, a_chunk);
++        half* avh = reinterpret_cast<half*>(&av);
++        #pragma unroll
++        for (int e = 0; e < 4; e++) As[0][a_chunk * 4 + e][a_row] = avh[e];
++
++        float2 bv = load_b_tile(B, K, N, block_col, 0, b_row, b_chunk);
++        half* bvh = reinterpret_cast<half*>(&bv);
++        #pragma unroll
++        for (int e = 0; e < 4; e++) Bs[0][b_row][b_chunk * 4 + e] = bvh[e];
++    }
++    __syncthreads();
++
++    int cur = 0;
++    int num_tiles = (K + BLOCK_K - 1) / BLOCK_K;
++
++    for (int t = 0; t < num_tiles; t++) {
++        int next = 1 - cur;
++        bool has_next = (t + 1 < num_tiles);
++        float2 av_next, bv_next;
++        if (has_next) {
++            int k0_next = (t + 1) * BLOCK_K;
++            av_next = load_a_tile(A, M, K, block_row, k0_next, a_row, a_chunk);
++            bv_next = load_b_tile(B, K, N, block_col, k0_next, b_row, b_chunk);
++        }
++
++        // Full unroll of this loop (the default for a bare '#pragma unroll')
++        // inflates live-range count enough that the compiler spills past the
++        // launch_bounds(256,1) budget's comfort zone: 114 VGPR/thread, capping
++        // real occupancy at 2 waves/SIMD (8 wavefronts/CU out of a 40 max --
++        // this GEMM has a VGPR floor from the K-tile+register-blocked design,
++        // not an LDS one: 8KB/block used out of 64KB LDS/CU). Capping the
++        // unroll factor at 8 measured lowest on real hardware across
++        // unroll={1,2,4,8,16(full)} -- 52-60 VGPR/thread depending on factor,
++        // consistently ~4 waves/SIMD, and unroll=8 specifically beat unroll=4
++        // (same 57 VGPR) on wall-clock despite identical occupancy, so this
++        // isn't purely register-count-driven -- some benefit from the
++        // shorter, more schedulable instruction sequence too. Head-to-head at
++        // M in {128..2101}, K=2048, N=12288 (this model's gate_up_proj
++        // shape): 2.79 -> 3.07-3.14 TFLOPS, ~10-13% over the unroll=4 result
++        // and ~30% over the original full-unroll kernel, correctness
++        // unchanged (max abs err 0.0000-0.0001 either way).
++        #pragma unroll 8
++        for (int kk = 0; kk < BLOCK_K; kk++) {
++            half a_reg[THREAD_M];
++            half b_reg[THREAD_N];
++            #pragma unroll
++            for (int i = 0; i < THREAD_M; i++)
++                a_reg[i] = As[cur][kk][ty * THREAD_M + i];
++            #pragma unroll
++            for (int j = 0; j < THREAD_N; j++)
++                b_reg[j] = Bs[cur][kk][tx * THREAD_N + j];
++            #pragma unroll
++            for (int i = 0; i < THREAD_M; i++) {
++                float af = __half2float(a_reg[i]);
++                #pragma unroll
++                for (int j = 0; j < THREAD_N; j++)
++                    acc[i][j] += af * __half2float(b_reg[j]);
++            }
++        }
++
++        if (has_next) {
++            half* avh = reinterpret_cast<half*>(&av_next);
++            #pragma unroll
++            for (int e = 0; e < 4; e++) As[next][a_chunk * 4 + e][a_row] = avh[e];
++            half* bvh = reinterpret_cast<half*>(&bv_next);
++            #pragma unroll
++            for (int e = 0; e < 4; e++) Bs[next][b_row][b_chunk * 4 + e] = bvh[e];
++        }
++        __syncthreads();
++        cur = next;
++    }
++
++    #pragma unroll
++    for (int i = 0; i < THREAD_M; i++) {
++        int gr = block_row + ty * THREAD_M + i;
++        if (gr >= M) continue;
++        #pragma unroll
++        for (int j = 0; j < THREAD_N; j++) {
++            int gc = block_col + tx * THREAD_N + j;
++            if (gc >= N) continue;
++            C[(size_t)gr * N + gc] = __float2half(acc[i][j]);
++        }
++    }
++}
++
++extern "C" {
++
++// C[M,N] = A[M,K] @ B[K,N], all row-major fp16. B must already be in
++// [K,N] layout (i.e. the *transpose* of vLLM's standard [N,K] weight
++// storage) -- transposing per call would defeat the purpose; callers are
++// expected to cache a transposed copy of each weight once, the same
++// pattern already established for rocblas_hssgemv_strided_batched in
++// gfx803_gemv.py.
++void gfx803_gemm_launch(const void* A, const void* B, void* C, int M, int N, int K, void* stream) {
++    dim3 block(256);
++    dim3 grid((N + BLOCK_N - 1) / BLOCK_N, (M + BLOCK_M - 1) / BLOCK_M);
++    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
++    gfx803_gemm_kernel<<<grid, block, 0, s>>>(
++        reinterpret_cast<const half*>(A),
++        reinterpret_cast<const half*>(B),
++        reinterpret_cast<half*>(C),
++        M, N, K);
++}
++
++} // extern "C"
+diff --git a/vllm/gfx803_kernels/gfx803_gemv_m.hip b/vllm/gfx803_kernels/gfx803_gemv_m.hip
+new file mode 100644
+index 0000000..0b9c4d0
+--- /dev/null
++++ b/vllm/gfx803_kernels/gfx803_gemv_m.hip
+@@ -0,0 +1,240 @@
++// Multi-token GEMV for gfx803 (Polaris/GCN3) decode, 2 <= M <= 16.
++//
++// Why this kernel exists: decode at M > 1 has no fast path on this arch. The
++// hand-written tiled GEMM that serves prefill tiles 64 activation rows at a
++// time, so at M=8 it computes 64 rows of MACs to produce 8 rows of output --
++// an 8x waste that puts it in the compute-bound regime instead of the
++// memory-bound one. Measured, it moved 12-48 GB/s of the card's ~168 GB/s
++// copy bandwidth at these sizes, and decode spends that on 113 of the 114
++// weight reads a step makes. rocBLAS's hand-written GEMV (ops.LLMM1) does
++// reach high bandwidth, but it asserts N == 1: its lanes walk K and each
++// lane's accumulator holds one row, so a second token would need a second
++// lane group while its grid is already spent on the feature axis.
++//
++// This kernel is that missing lane group, kept in registers instead. A wave
++// of 64 lanes is divided between output rows and lanes-along-K:
++//
++//     lane = lrow * LPR + klane         (klane walks K, lrow picks a row)
++//
++// and every lane keeps one fp32 accumulator per token. The weight chunk a
++// lane loads is then reused for the whole batch, which is the point: at M=8
++// it serves eight tokens' worth of MACs, against one for a layout that puts
++// the tokens in the lanes.
++//
++// The tuning is all one trade, and it is not about arithmetic. Saturation
++// needs weight loads in flight, which needs waves per CU, which the register
++// count sets: MTOK = 2/4/8/16 compile to 30/46/62/102 VGPRs, and the same
++// weight shape moved 181 GB/s at the first count and 95 GB/s at the third.
++// So the batch costs registers, and the batch is what buys reuse. The
++// measured optimum divides the wave as LPR=32 lanes per row -- two rows per
++// wave -- with the batch held in accumulators.
++//
++// Two variants are worth not re-attempting. Putting the tokens in the lanes
++// (three-way split of the wave, one accumulator per lane) holds 28 VGPRs
++// flat across every batch size and measured slower everywhere, because the
++// reuse then has to come from cache rather than registers. Summing the eight
++// products of a chunk in packed fp16 instead of converting to fp32 was also
++// measured, at M=2..8, and came out no faster (46-76 GB/s against 58-83
++// GB/s for fp32 accumulation at M=8), so it was not worth its rounding.
++//
++// Weights are read in their native [N, K] layout. That is deliberate: the
++// [K, N] layout the tiled GEMM wants has to be produced by a transposed copy
++// that costs VRAM and caps which weights are eligible (lm_head, a quarter of
++// this model's weights, is past the cap and falls back to Tensile). Here the
++// lanes are adjacent along K, so the native row-major read is already
++// coalesced and no weight is out of reach.
++//
++// The dispatch instantiates the next power of two at or above M, so the
++// kernel has to mask the slots past the real batch: an unmasked store writes
++// into whatever follows the output tensor. The exact width gets its own
++// instantiation because the mask costs about a tenth of the throughput at
++// M=8 when it is only ever true.
++//
++// Compile (from the directory holding the Python loader, which is where the
++// .so must land for its __file__-relative ctypes path to find it):
++//   hipcc --offload-arch=gfx803 -O3 -shared -fPIC \
++//     -o libgfx803gemv_m.so ../../gfx803_kernels/gfx803_gemv_m.hip
++#include <hip/hip_runtime.h>
++#include <hip/hip_fp16.h>
++
++#define WAVE 64
++
++// Tunables, overridable from the compile line because which values this card
++// wants is not visible from the source. LPR is how many lanes share the K
++// walk of one row; the rest of the wave covers further rows. The launch bound
++// is the other half of the occupancy trade: it decides how many waves a CU
++// holds, and therefore how much weight traffic can be in flight.
++#ifndef GEMV_M_LPR
++#define GEMV_M_LPR 32
++#endif
++#ifndef GEMV_M_THREADS
++#define GEMV_M_THREADS 256
++#endif
++#ifndef GEMV_M_MIN_BLOCKS
++#define GEMV_M_MIN_BLOCKS 2
++#endif
++#ifndef GEMV_M_UNROLL
++#define GEMV_M_UNROLL 2
++#endif
++
++// Eight halves, kept packed. Only the tail of a row can clamp a chunk, and it
++// is reached only when K is not a multiple of 8.
++__device__ __forceinline__ void load8_packed(const half* __restrict__ p,
++                                             bool full, int K, int k,
++                                             half2* out)
++{
++    if (full) {
++        *reinterpret_cast<float4*>(out) = *reinterpret_cast<const float4*>(p);
++    } else {
++        #pragma unroll
++        for (int e = 0; e < 4; e++) {
++            const half lo = (k + 2 * e < K) ? p[2 * e] : __float2half(0.f);
++            const half hi = (k + 2 * e + 1 < K) ? p[2 * e + 1] : __float2half(0.f);
++            out[e] = __halves2half2(lo, hi);
++        }
++    }
++}
++
++__device__ __forceinline__ void cvt8(const half2* __restrict__ p, float* out)
++{
++    #pragma unroll
++    for (int j = 0; j < 4; j++) {
++        const float2 v = __half22float2(p[j]);
++        out[2 * j] = v.x;
++        out[2 * j + 1] = v.y;
++    }
++}
++
++// EXACT says the batch is the whole template width, which lets the masks in
++// the token loop fold away. The dispatch cannot know that at compile time, so
++// the exact width gets its own instantiation: masking costs about a tenth of
++// the throughput at M=8 when it is only ever true.
++template <int MTOK, int LPR, bool EXACT>
++__global__ __launch_bounds__(GEMV_M_THREADS, GEMV_M_MIN_BLOCKS)
++void gfx803_gemv_m_kernel(const half* __restrict__ X,
++                          const half* __restrict__ W, half* __restrict__ C,
++                          int M, int N, int K)
++{
++    static_assert(LPR <= WAVE && WAVE % LPR == 0, "LPR must divide the wave");
++    constexpr int ROWS_PER_WAVE = WAVE / LPR;
++    constexpr int WAVES_PER_BLOCK = GEMV_M_THREADS / WAVE;
++
++    const int lane = threadIdx.x & (WAVE - 1);
++    const int wave = threadIdx.x / WAVE;
++    // Lane within its K group, and which of the wave's rows it accumulates.
++    const int klane = lane % LPR;
++    const int lrow = lane / LPR;
++    const int rows_per_block = ROWS_PER_WAVE * WAVES_PER_BLOCK;
++    const int64_t row =
++        (int64_t)blockIdx.x * rows_per_block + wave * ROWS_PER_WAVE + lrow;
++    const bool row_ok = (row < N);
++    const half* __restrict__ wrow = W + row * K;
++
++    float acc[MTOK];
++    #pragma unroll
++    for (int m = 0; m < MTOK; m++) acc[m] = 0.0f;
++
++    const int chunks = (K + 7) >> 3;
++    const int niter = (chunks + LPR - 1) / LPR;
++
++    #pragma unroll GEMV_M_UNROLL
++    for (int i = 0; i < niter; i++) {
++        const int c = klane + i * LPR;
++        // K is normally a multiple of the chunk size, so this only rejects
++        // anything in the last iteration and only for the high lanes of a
++        // group. It stays a predicate rather than a break so the loop keeps a
++        // trip count the compiler can unroll.
++        if (c < chunks) {
++            const int k = c * 8;
++            const bool full = (k + 8 <= K);
++            // The batch's activation is staged, and the weight chunk is
++            // loaded with those loads still in flight. Both orderings
++            // compile to the same register count, so the compiler is not
++            // choosing between them on pressure: staging first and putting
++            // the weight load last measured 8% faster at M=8 and 28% at M=2
++            // than loading the weight first. Each lane's weight chunk is then
++            // reused for every staged token, which is where the batch's
++            // bytes-per-flop comes from -- the variant that moved the tokens
++            // into the lanes instead, so that a chunk served one token per
++            // lane, held a flat 28 VGPRs and was slower at every batch size.
++            half2 x2[MTOK][4];
++            #pragma unroll
++            for (int m = 0; m < MTOK; m++) {
++                if (EXACT || m < M)
++                    load8_packed(X + (int64_t)m * K + k, full, K, k, x2[m]);
++                else
++                    #pragma unroll
++                    for (int e = 0; e < 4; e++)
++                        x2[m][e] = __floats2half2_rn(0.f, 0.f);
++            }
++            float wv[8];
++            if (row_ok) {
++                half2 w2[4];
++                load8_packed(wrow + k, full, K, k, w2);
++                cvt8(w2, wv);
++            } else {
++                #pragma unroll
++                for (int e = 0; e < 8; e++) wv[e] = 0.f;
++            }
++            #pragma unroll
++            for (int m = 0; m < MTOK; m++) {
++                float xv[8];
++                cvt8(x2[m], xv);
++                #pragma unroll
++                for (int e = 0; e < 8; e++) acc[m] = fmaf(xv[e], wv[e], acc[m]);
++            }
++        }
++    }
++
++    // Each lane holds a partial over the chunks its group walked; a row needs
++    // the whole group's partials. xor-shuffles stay inside one group because
++    // the groups are aligned to LPR and LPR is a power of two.
++    #pragma unroll
++    for (int m = 0; m < MTOK; m++) {
++        #pragma unroll
++        for (int mask = LPR / 2; mask >= 1; mask /= 2)
++            acc[m] += __shfl_xor(acc[m], mask);
++    }
++
++    if (klane == 0 && row_ok) {
++        #pragma unroll
++        for (int m = 0; m < MTOK; m++)
++            if (EXACT || m < M) C[(int64_t)m * N + row] = __float2half(acc[m]);
++    }
++}
++
++extern "C" {
++
++// One instantiation of the kernel, including the grid its wave layout
++// implies: rows per block is how many rows a wave owns times how many waves
++// a block has.
++#define LAUNCH_GEMV_M(MTOK)                                                    \
++    do {                                                                       \
++        constexpr int RPB = (WAVE / GEMV_M_LPR) * (GEMV_M_THREADS / WAVE);     \
++        dim3 grid((N + RPB - 1) / RPB);                                        \
++        if (M == MTOK)                                                         \
++            gfx803_gemv_m_kernel<MTOK, GEMV_M_LPR, true>                       \
++                <<<grid, GEMV_M_THREADS, 0, s>>>(x, w, c, M, N, K);            \
++        else                                                                   \
++            gfx803_gemv_m_kernel<MTOK, GEMV_M_LPR, false>                      \
++                <<<grid, GEMV_M_THREADS, 0, s>>>(x, w, c, M, N, K);            \
++    } while (0)
++
++// C[M, N] = X[M, K] @ W[N, K]^T, all row-major fp16, W in vLLM's native
++// [out_features, in_features] layout. M must be in [2, 16]; larger M stays on
++// the tiled GEMM, whose 64-row tile is full at those sizes.
++void gfx803_gemv_m_launch(const void* X, const void* W, void* C, int M, int N,
++                          int K, void* stream)
++{
++    if (M < 2 || M > 16) return;
++    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
++    const half* x = reinterpret_cast<const half*>(X);
++    const half* w = reinterpret_cast<const half*>(W);
++    half* c = reinterpret_cast<half*>(C);
++    if (M <= 2) LAUNCH_GEMV_M(2);
++    else if (M <= 4) LAUNCH_GEMV_M(4);
++    else if (M <= 8) LAUNCH_GEMV_M(8);
++    else LAUNCH_GEMV_M(16);
++}
++
++} // extern "C"
+diff --git a/vllm/model_executor/layers/.gitignore b/vllm/model_executor/layers/.gitignore
+new file mode 100644
+index 0000000..5ae46b4
+--- /dev/null
++++ b/vllm/model_executor/layers/.gitignore
+@@ -0,0 +1 @@
++libgfx803gemm.so
+diff --git a/vllm/model_executor/layers/gfx803_gemv.py b/vllm/model_executor/layers/gfx803_gemv.py
+new file mode 100644
+index 0000000..04a995a
+--- /dev/null
++++ b/vllm/model_executor/layers/gfx803_gemv.py
+@@ -0,0 +1,248 @@
++"""gfx803 (Polaris/GCN3) skinny-GEMM fast path.
++
++rocBLAS/Tensile ships no tuned fp16 GEMM kernels for gfx803 at all --
++every fp16 GEMM call falls through to Tensile's generic `_fallback_`
++library (a portability-only path, never benchmark-tuned), which dispatches
++a large-M-tile (e.g. 128-row) kernel even for decode's actual M=1 shape --
++~127/128 of every compute grid wasted on padding. Measured ~1.31ms/call
++average via rocprofv3 kernel-trace on real hardware, ~98.6% of decode
++step time (see NOTES.md, "Root-caused bugs and their fixes").
++
++Three fast paths, combined:
++
++1. **`ops.LLMM1`** (vLLM's own existing custom kernel,
++   `csrc/rocm/skinny_gemms.cu`'s `LLGemm1_kernel`) -- despite being gated
++   in vLLM upstream to `on_gfx9()`/`on_gfx1x()` only, this
++   specific kernel (unlike the `wvSplitK_*` family in the same file) uses
++   only portable HIP intrinsics (`__hmul2`/`__hfma2`/`__shfl_xor`), no
++   GFX9+-only dot-product ASM (`v_dot2_f32_f16`) or MFMA -- and the
++   compiled `_rocm_C.abi3.so` on this box already contains gfx803 code
++   objects (this whole stack is built targeting gfx803), so it runs as-is,
++   no rebuild needed. **BUT: silently wrong
++   at larger K, including within vLLM's own stated `k<=8192` safety gate**
++   -- direct correctness check (`torch.nn.functional.linear` reference)
++   found K=1536 correct up to M=151936, while K=8192 and K=8064 both
++   launch cleanly but return `max_abs_diff` ~4.2-4.5 (catastrophic, not
++   fp16 noise) -- a real bug in this kernel at scale. Candidate root cause
++   (not yet confirmed by disassembly/profiling, see NOTES.md):
++   `LLMM1()`'s host launcher computes `NUM_THREADS = ceil_to_64(K/8)`,
++   which lands at exactly 1024 threads/block for both K=8064 and K=8192 --
++   plausibly at or past this hardware's real per-block limit once combined
++   with the kernel's per-thread register footprint -- while the kernel's
++   second-stage warp-shuffle reduction (`for mask in 16,8,4,2,1: ...` then
++   a single `__shfl_xor(_, 16)`) hardcodes an assumption of at most 32
++   warps per block, a pattern that reads as ported from 32-lane-warp CUDA
++   without adjustment for AMD's 64-lane wavefronts. Neither has been
++   confirmed as *the* cause; both are plausible given the failure
++   threshold. Only used here for K<=4096 -- covers this model's K=1536
++   shapes (o_proj, qkv_proj, gate_up_proj, lm_head) with real margin below
++   the K=8064 failure point.
++2. **`gfx803_triton_gemv`** (this repo's own Triton kernel, below) --
++   used for K>4096 (down_proj's K=8960). Avoids LLMM1's bug entirely by
++   not sharing its code (a plain `tl.load`+multiply+`tl.sum` reduction
++   per BLOCK_K tile, no warp-shuffle assumptions of any kind), and beats
++   `rocblas_hssgemv_strided_batched` (this file's 3rd path, now used only
++   as the correctness-reference/last-resort fallback) by ~9% at down_proj's
++   exact shape (M=1536, K=8960; median of 200-iter trials after warmup,
++   tuned BLOCK_M=16/BLOCK_K=256/num_warps=2 out of a 48-point sweep).
++3. **`rocblas_hssgemv_strided_batched`** (rocBLAS's hand-written,
++   non-Tensile GEMV kernel, called via ctypes since PyTorch doesn't
++   expose its internal rocBLAS handle to Python) -- kept as the fallback
++   for anywhere LLMM1's constraints (`bias is None`, `m % 2 == 0`) aren't
++   met before bias is folded in, and as the correctness reference this
++   whole module's other two paths were verified against.
++
++Benchmarked directly (real Qwen2.5-1.5B shapes, all three kernels, 100+
++iters after warmup): LLMM1 beats rocblas_hssgemv on every K<=4096 shape --
++o_proj ~2x, qkv_proj ~1.9x, gate_up_proj ~1.6x. gfx803_triton_gemv beats
++rocblas_hssgemv by ~9% at down_proj's K=8960 shape. rocblas_hssgemv itself
++is 32x/27x/7.2x/9.8x/3.3x faster than the original untuned-Tensile-GEMM
++path average across o_proj/qkv_proj/gate_up_proj/down_proj/lm_head
++respectively (see NOTES.md for the
++GEMM-vs-GEMV numbers). Correctness verified against
++`torch.nn.functional.linear` for every routed shape actually used in this
++model (o_proj, qkv_proj, gate_up_proj, down_proj, lm_head) -- diffs
++consistent with ordinary fp16-accumulation-order noise (mean abs diff
++~1e-6 to ~2e-4), not the K-scale bug above.
++"""
++
++import ctypes
++import functools
++
++import torch
++
++from vllm import _custom_ops as ops
++from vllm.triton_utils import tl, triton
++
++_LLMM1_MAX_K = 4096  # verified-safe ceiling; K=8064/8192 measured wrong
++
++_ROCBLAS_OPERATION_NONE = 111
++_ROCBLAS_OPERATION_TRANSPOSE = 112
++_ROCBLAS_STATUS_SUCCESS = 0
++
++
++@functools.lru_cache(maxsize=1)
++def _librocblas() -> ctypes.CDLL:
++    lib = ctypes.CDLL("librocblas.so", mode=ctypes.RTLD_GLOBAL)
++    lib.rocblas_hssgemv_strided_batched.argtypes = [
++        ctypes.c_void_p,  # handle
++        ctypes.c_int,  # transA
++        ctypes.c_int,  # m
++        ctypes.c_int,  # n
++        ctypes.c_void_p,  # alpha ptr (host)
++        ctypes.c_void_p,  # A
++        ctypes.c_int,  # lda
++        ctypes.c_int64,  # strideA
++        ctypes.c_void_p,  # x
++        ctypes.c_int,  # incx
++        ctypes.c_int64,  # stridex
++        ctypes.c_void_p,  # beta ptr (host)
++        ctypes.c_void_p,  # y
++        ctypes.c_int,  # incy
++        ctypes.c_int64,  # stridey
++        ctypes.c_int,  # batch_count
++    ]
++    lib.rocblas_hssgemv_strided_batched.restype = ctypes.c_int
++    return lib
++
++
++@functools.lru_cache(maxsize=1)
++def _rocblas_handle() -> ctypes.c_void_p:
++    lib = _librocblas()
++    handle = ctypes.c_void_p()
++    status = lib.rocblas_create_handle(ctypes.byref(handle))
++    assert status == _ROCBLAS_STATUS_SUCCESS, f"rocblas_create_handle failed: {status}"
++    return handle
++
++
++def gfx803_skinny_gemv(
++    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
++) -> torch.Tensor:
++    """y = weight @ x (+ bias) for a single decode token (x: length-K fp16 vector).
++
++    weight: [M, K] fp16, row-major/contiguous (vLLM's standard layout).
++    Returns: [M] fp32 (matches rocblas_hssgemv_strided_batched's S-accumulate
++    output type -- callers on the fp16-through path should cast back).
++
++    Bias is folded in via the GEMV's own beta/y-accumulate (y initialized to
++    bias, beta=1) rather than a separate elementwise add -- avoids excluding
++    Qwen2's qkv_proj (which has bias=True on q/k/v while o_proj/gate_up/down
++    don't) from this fast path entirely.
++    """
++    M, K = weight.shape
++    lib = _librocblas()
++    handle = _rocblas_handle()
++    lib.rocblas_set_stream(handle, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
++
++    alpha = ctypes.c_float(1.0)
++    if bias is not None:
++        y = bias.to(torch.float32).clone()
++        beta = ctypes.c_float(1.0)
++    else:
++        y = torch.empty(M, dtype=torch.float32, device=x.device)
++        beta = ctypes.c_float(0.0)
++    status = lib.rocblas_hssgemv_strided_batched(
++        handle, _ROCBLAS_OPERATION_TRANSPOSE,
++        K, M,
++        ctypes.cast(ctypes.byref(alpha), ctypes.c_void_p),
++        weight.data_ptr(), K, K * M,
++        x.data_ptr(), 1, 0,
++        ctypes.cast(ctypes.byref(beta), ctypes.c_void_p),
++        y.data_ptr(), 1, 0,
++        1,
++    )
++    assert status == _ROCBLAS_STATUS_SUCCESS, f"rocblas_hssgemv_strided_batched failed: {status}"
++    return y
++
++
++@triton.jit
++def _skinny_gemv_kernel(
++    x_ptr, w_ptr, bias_ptr, out_ptr,
++    K, M,
++    stride_wm, stride_wk,
++    HAS_BIAS: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    rm = pid * BLOCK_M + tl.arange(0, BLOCK_M)
++    rm_mask = rm < M
++
++    acc = tl.zeros([BLOCK_M], dtype=tl.float32)
++    for k0 in range(0, K, BLOCK_K):
++        rk = k0 + tl.arange(0, BLOCK_K)
++        rk_mask = rk < K
++        x = tl.load(x_ptr + rk, mask=rk_mask, other=0.0).to(tl.float32)
++        w = tl.load(
++            w_ptr + rm[:, None] * stride_wm + rk[None, :] * stride_wk,
++            mask=rm_mask[:, None] & rk_mask[None, :],
++            other=0.0,
++        ).to(tl.float32)
++        acc += tl.sum(w * x[None, :], axis=1)
++
++    if HAS_BIAS:
++        acc += tl.load(bias_ptr + rm, mask=rm_mask, other=0.0).to(tl.float32)
++
++    tl.store(out_ptr + rm, acc, mask=rm_mask)
++
++
++def gfx803_triton_gemv(
++    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
++) -> torch.Tensor:
++    """y = weight @ x (+ bias) for a single decode token, own Triton kernel.
++
++    NOT CURRENTLY DISPATCHED -- see gfx803_skinny_linear. A synthetic-random-
++    data correctness check passes at every real shape in this model
++    (including down_proj's K=6144), and a live check during real generation
++    also came back clean when forced to run alongside every other decode
++    shape too -- but with ONLY down_proj routed through this kernel (its
++    intended, narrower use), real end-to-end generation produced degenerate
++    output (repeated-token collapse) while the same weight/activation
++    pairing checked out fine via LLMM1/rocBLAS. Root cause not isolated:
++    every attempt to capture real per-call activations for direct
++    comparison (CUDA-graph capture bypasses this kernel's own Python
++    dispatch on replay; forcing eager execution to avoid that triggers an
++    unrelated, extremely slow first-time LLVM/Triton compile in the vision
++    encoder path that doesn't reliably finish). Kept here, undispatched,
++    for a future attempt with a cleaner instrumentation approach. See
++    NOTES.md for the full investigation.
++    """
++    M, K = weight.shape
++    out = torch.empty(M, dtype=torch.float32, device=x.device)
++    grid = (triton.cdiv(M, 16),)
++    _skinny_gemv_kernel[grid](
++        x, weight, bias, out,
++        K, M,
++        weight.stride(0), weight.stride(1),
++        HAS_BIAS=bias is not None,
++        BLOCK_M=16, BLOCK_K=256,
++        num_warps=2,
++    )
++    return out
++
++
++def gfx803_skinny_linear(
++    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
++) -> torch.Tensor:
++    """Decode-time (n==1) linear layer for gfx803: LLMM1 where verified safe,
++    rocblas_hssgemv_strided_batched otherwise. Returns fp32 (matches both
++    kernels' accumulate type -- callers on the fp16-through path should cast
++    back). See module docstring for why K gates LLMM1's use, and
++    gfx803_triton_gemv's own docstring for why it's defined but not
++    dispatched here.
++    """
++    M, K = weight.shape
++    if K <= _LLMM1_MAX_K and M % 2 == 0:
++        # rows_per_block=2 measured fastest on every shape in this model
++        # (18.56-1883.80us range, 1-4% better than 4, median of 3x200-iter
++        # trials -- a single-trial sweep first suggested 4 was better for
++        # o_proj specifically, that was measurement noise, not real).
++        out = ops.LLMM1(weight, x.unsqueeze(0), 2).view(M)
++        if bias is not None:
++            # LLMM1 returns fp16 (matching bias's dtype) already -- add
++            # directly, no fp32 round-trip needed (this repo's own
++            # correctness check already accepts LLMM1's fp16-internal
++            # accumulation, so bias-add precision isn't a new concern).
++            out = out + bias
++        return out
++    return gfx803_skinny_gemv(x, weight, bias).to(x.dtype)
+diff --git a/vllm/model_executor/layers/gfx803_gemv_m.py b/vllm/model_executor/layers/gfx803_gemv_m.py
+new file mode 100644
+index 0000000..241b8bf
+--- /dev/null
++++ b/vllm/model_executor/layers/gfx803_gemv_m.py
+@@ -0,0 +1,139 @@
++"""gfx803 (Polaris/GCN3) multi-token GEMV for decode at 2 <= M <= 16.
++
++Decode at M > 1 previously had no gfx803-specific path at all: the tiled
++GEMM in gfx803_prefill_gemm.py tiles 64 activation rows, so it does 8x the
++MACs at M=8 and measured 12-48 GB/s of the card's ~168 GB/s copy bandwidth
++at these sizes (see that module's docstring and NOTES.md). This kernel keeps
++the LLMM1 structure -- a wave owns its output rows and its lanes walk K in
++8-half chunks -- and adds the one thing LLMM1 cannot do: it divides the wave
++between rows and lanes-per-row so that a lane's weight chunk is reused for
++every token of the batch, with one fp32 accumulator per (row, token) pair.
++LLMM1 asserts N == 1 for exactly the opposite reason: its grid is the output
++feature axis, so a second token would need a second set of blocks to
++re-read the same weights.
++
++Measured per-decode-step GEMM time for this model's shapes (28 layers plus
++lm_head, M=2/4/8/16): 10.8 / 11.1 / 14.9 / 31.4 ms, against ~33 ms for the
++tiled GEMM path at M=8. The budget is a memory roofline of ~6.7 ms per step
++-- 1134 MB of weights at 169 GB/s -- so what is left is not arithmetic:
++adding a token costs registers (MTOK=2/4/8/16 compile to 30/42/61/101 VGPRs)
++and registers cost waves per CU, which is what a latency-bound kernel needs
++in order to keep enough weight loads in flight. An earlier variant that put
++the tokens in the lanes instead held 28 VGPRs flat and measured slower at
++every batch size, because a weight chunk then fed one token per lane and the
++batch's reuse had to come from cache rather than registers.
++
++Unlike gfx803_prefill_gemm.py this needs no transposed weight copy and so no
++per-weight or total VRAM budget: the kernel reads vLLM's native [N, K]
++layout, because lanes are adjacent along K and a native row-major read is
++therefore already coalesced. Weights of any size are eligible, which is what
++brings lm_head (a quarter of this model's weights, past the tiled GEMM's
++per-weight cache cap) onto a fast path at M > 1.
++
++Compile, from this directory (the loader builds its ctypes path from
++`__file__`, so the .so has to land next to it):
++    hipcc --offload-arch=gfx803 -O3 -shared -fPIC \
++      -o libgfx803gemv_m.so ../../gfx803_kernels/gfx803_gemv_m.hip
++"""
++
++import ctypes
++import functools
++import os
++
++import torch
++
++_LIB_PATH = __file__.rsplit("/", 1)[0] + "/libgfx803gemv_m.so"
++
++# Exists so that this path can be A/B'd against the tiled GEMM's inside one
++# engine configuration, the way VLLM_GFX803_GEMM_CACHE_MB and
++# VLLM_GFX803_ATTN_HIP_KERNEL do for the other gfx803 paths. Read at import
++# because a process picks one configuration and keeps it.
++_ENABLED = os.environ.get("VLLM_GFX803_GEMV_M", "1") != "0"
++
++_ARG_TYPES = [
++    ctypes.c_void_p,  # X
++    ctypes.c_void_p,  # W
++    ctypes.c_void_p,  # C
++    ctypes.c_int,  # M
++    ctypes.c_int,  # N
++    ctypes.c_int,  # K
++    ctypes.c_void_p,  # stream
++]
++
++
++@functools.lru_cache(maxsize=None)
++def _launcher(symbol: str):
++    try:
++        lib = ctypes.CDLL(_LIB_PATH, mode=ctypes.RTLD_GLOBAL)
++    except OSError:
++        # No compiled .so next to this file, which is the normal state of a
++        # fresh checkout: the kernels are built on the machine that runs them.
++        return None, None
++    fn = getattr(lib, symbol)
++    fn.argtypes = _ARG_TYPES
++    fn.restype = None
++    # The library object is returned alongside the symbol because the symbol
++    # alone does not keep the dlopen'd handle alive.
++    return lib, fn
++
++
++def gfx803_gemv_m_into(
++    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
++) -> bool:
++    """Write x @ weight.T into out, which must be [M, N] fp16.
++
++    Exists separately from gfx803_gemv_m so that a caller can hand in a
++    buffer whose contents it controls: the probe fills out with NaN first, so
++    that an output the kernel never wrote is reported instead of being read
++    as a numerical error.
++
++    Args:
++        x: [M, K] fp16, row-major and contiguous.
++        weight: [N, K] fp16, vLLM's native row-major layout.
++        out: [M, N] fp16 destination, written in full.
++
++    Returns:
++        True if the kernel ran. False if M is outside the kernel's range, the
++        shapes do not line up, or the compiled kernel is absent, in which case
++        out is left untouched.
++    """
++    if not _ENABLED:
++        return False
++    M, K = x.shape
++    N = weight.shape[0]
++    if not 2 <= M <= 16 or K != weight.shape[1] or out.shape != (M, N):
++        return False
++    _, fn = _launcher("gfx803_gemv_m_launch")
++    if fn is None:
++        return False
++    fn(
++        x.data_ptr(),
++        weight.data_ptr(),
++        out.data_ptr(),
++        M,
++        N,
++        K,
++        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream),
++    )
++    return True
++
++
++def gfx803_gemv_m(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
++    """C = x @ weight.T for 2 <= M <= 16, fp32 accumulation throughout.
++
++    Args:
++        x: [M, K] fp16, row-major and contiguous.
++        weight: [N, K] fp16, vLLM's native row-major layout.
++
++    Returns:
++        [M, N] fp16, or None if M is outside the kernel's range or the
++        compiled kernel is absent, so that the caller can fall back.
++    """
++    if _launcher("gfx803_gemv_m_launch")[1] is None:
++        return None
++    M, K = x.shape
++    out = torch.empty(M, weight.shape[0], dtype=torch.float16, device=x.device)
++    if not gfx803_gemv_m_into(x, weight, out):
++        return None
++    return out
++
+diff --git a/vllm/model_executor/layers/gfx803_prefill_gemm.py b/vllm/model_executor/layers/gfx803_prefill_gemm.py
+new file mode 100644
+index 0000000..c7669c4
+--- /dev/null
++++ b/vllm/model_executor/layers/gfx803_prefill_gemm.py
+@@ -0,0 +1,151 @@
++"""gfx803 (Polaris/GCN3) hand-written GEMM for prefill (n>1) linear layers.
++
++Routed to ONLY gate_up_proj-shaped weights (out_features >= 8192, see the
++caller-side gate in utils.py), no upper or lower M bound -- re-measured
++head-to-head against rocBLAS/Tensile's fixed gfx803 fp16 HPA kernel
++(`patches/rocblas/tensile-gfx803-fp16-nond16.patch` +
++`r9nano_Cijk_Ailk_Bljk_HB.yaml`) on real, VRAM-clock-fixed hardware: this
++kernel wins at every M measured, 128 through 8192. Coverage is bounded
++instead by VLLM_GFX803_GEMM_CACHE_MB (see _MAX_TOTAL_CACHE_BYTES below) --
++weights past that budget fall back to Tensile every call, which still
++wins at o_proj/down_proj-shaped weights it was never tuned to beat.
++
++The kernel itself: root-caused via direct inspection of the compiled
++gfx803 ISA (extract the code object with `clang-offload-bundler
++-unbundle`, read resource usage with `llvm-readobj --notes`) -- a plain
++tiled+register-blocked design was silently spilling 35 VGPRs/thread to
++memory every iteration because the compiler was targeting a
++higher-occupancy config than this kernel's real register need supports.
++`__launch_bounds__(256, 1)` (trade occupancy for register budget)
++eliminates the spilling entirely, and combined with double buffering
++(prefetch the next K-tile while computing on the current one) is what
++gets it competitive at all (see NOTES.md for the
++full investigation).
++
++Compiled once via `hipcc --offload-arch=gfx803 -O3 -shared -fPIC -o
++libgfx803gemm.so ../../gfx803_kernels/gfx803_gemm_lib.hip` (source lives
++in `vllm/gfx803_kernels/`, not this directory -- the compiled `.so` still
++needs to land here, next to this loader, for the `__file__`-relative
++ctypes path below to find it), loaded here via ctypes -- same pattern as
++gfx803_gemv.py's rocBLAS bridge, since PyTorch doesn't expose a way to
++launch an arbitrary custom HIP kernel from
++Python without either a full C++ extension rebuild or this ctypes
++approach.
++
++IMPORTANT layout requirement: the kernel computes C[M,N] = A[M,K] @
++B[K,N], with B expected in [K,N] row-major layout -- the *transpose* of
++vLLM's standard [N,K] (out_features, in_features) weight storage.
++Transposing per call would erase the whole performance win, so this
++module caches one transposed-contiguous copy of each weight tensor
++(keyed by the weight tensor's identity) the first time it's used, exactly
++the same one-time-cost-then-reuse pattern as everything else in this
++gfx803 kernel set.
++
++A native-[N,K]-layout variant (no transpose, no cache) was tried and
++reverted -- see NOTES.md. Reading the weight in
++its native layout means adjacent threads land on far-apart rows (K*2
++bytes apart) instead of the contiguous, coalesced reads the transposed
++layout gives, and that per-call slowdown outweighed the coverage gain it
++would have bought back then (moot now that coverage is intentionally
++narrowed to gate_up_proj only).
++"""
++
++import ctypes
++import functools
++import os
++
++import torch
++
++_LIB_PATH = __file__.rsplit("/", 1)[0] + "/libgfx803gemm.so"
++
++
++@functools.lru_cache(maxsize=1)
++def _lib() -> ctypes.CDLL:
++    lib = ctypes.CDLL(_LIB_PATH, mode=ctypes.RTLD_GLOBAL)
++    lib.gfx803_gemm_launch.argtypes = [
++        ctypes.c_void_p,  # A
++        ctypes.c_void_p,  # B
++        ctypes.c_void_p,  # C
++        ctypes.c_int,  # M
++        ctypes.c_int,  # N
++        ctypes.c_int,  # K
++        ctypes.c_void_p,  # stream
++    ]
++    lib.gfx803_gemm_launch.restype = None
++    return lib
++
++
++# weight tensor id() -> transposed-contiguous [K, N] fp16 copy. Weights are
++# static after model load, so this is a true one-time cost per weight, not
++# a per-call cost -- id() is safe here because we only ever cache a live
++# nn.Parameter's storage for the process lifetime (never a transient
++# tensor), matching how vLLM itself holds weight references.
++#
++# The caller (utils.py) now only routes gate_up_proj-shaped weights here
++# (see this module's docstring), so the cap only needs to admit that one
++# shape -- ~55MB/layer * 28 layers ~= 1.5GB total, a real, permanent VRAM
++# cost (this box's RX 470 has 8GB total), accepted because it's the only
++# shape left where this kernel actually wins once Tensile's fixed fp16
++# kernel is in the built image. Previously this cap was set to EXCLUDE
++# gate_up_proj and admit o_proj/down_proj instead, back when this kernel
++# was the fast path for those shapes too -- see NOTES.md for why
++# that routing changed.
++_MAX_CACHED_WEIGHT_BYTES = 64 * 1024 * 1024
++# Total budget across every cached weight, not just the per-weight cap
++# above. Default 768MB (~10% of an 8GB card) leaves ~8-12 of Qwen3.5-2B's
++# 24 gate_up_proj layers permanently uncached (full coverage needs
++# ~1.15GB: 24 * ~48MB/layer at K=2048 N=12288 fp16), so those layers'
++# prefill calls fall through to Tensile every time. Raising this budget
++# buys more prefill coverage; the cache is populated during the first real
++# forward pass, before vLLM's KV-cache memory profiling settles, so a
++# bigger cache does shrink the KV-cache pool -- but measured decode
++# throughput is unaffected by that shrink at every budget tried (768MB and
++# 1200MB both measured at 22.6 tok/s on this box, Qwen3.5-2B, 2101-token
++# prompt, RX 470 8GB, gpu_memory_utilization=0.98, single-request batch=1,
++# 2026-08-29 -- decode is bounded by the Triton paged-attention fallback
++# and rocBLAS's GEMV kernel, neither of which this cache touches). Raise
++# this freely for prefill-heavy workloads via the VLLM_GFX803_GEMM_CACHE_MB
++# env var (MB, not bytes) -- see README.md's gfx803 section for the
++# measured curve.
++_MAX_TOTAL_CACHE_BYTES = int(os.environ.get("VLLM_GFX803_GEMM_CACHE_MB", "768")) * 1024 * 1024
++_TRANSPOSED_WEIGHT_CACHE: dict[int, torch.Tensor] = {}
++_cache_bytes_used = 0
++
++
++def _transposed_weight(weight: torch.Tensor) -> torch.Tensor | None:
++    global _cache_bytes_used
++    key = id(weight)
++    cached = _TRANSPOSED_WEIGHT_CACHE.get(key)
++    if cached is not None:
++        return cached
++    nbytes = weight.numel() * weight.element_size()
++    if nbytes > _MAX_CACHED_WEIGHT_BYTES:
++        return None
++    if _cache_bytes_used + nbytes > _MAX_TOTAL_CACHE_BYTES:
++        return None
++    cached = weight.t().contiguous()
++    _TRANSPOSED_WEIGHT_CACHE[key] = cached
++    _cache_bytes_used += nbytes
++    return cached
++
++
++def gfx803_prefill_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
++    """C = x @ weight.T, x: [M, K] fp16, weight: [N, K] fp16 (vLLM's
++    standard row-major layout). Returns [M, N] fp16, or None if `weight`
++    is too large to cache a transposed copy of (see
++    `_MAX_CACHED_WEIGHT_BYTES`) -- callers must fall back to their normal
++    GEMM path in that case.
++    """
++    M, K = x.shape
++    N = weight.shape[0]
++    b = _transposed_weight(weight)
++    if b is None:
++        return None
++    out = torch.empty(M, N, dtype=torch.float16, device=x.device)
++    lib = _lib()
++    lib.gfx803_gemm_launch(
++        x.data_ptr(), b.data_ptr(), out.data_ptr(),
++        M, N, K,
++        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream),
++    )
++    return out
+diff --git a/vllm/model_executor/layers/utils.py b/vllm/model_executor/layers/utils.py
+index 2056c90..5a0e090 100644
+--- a/vllm/model_executor/layers/utils.py
++++ b/vllm/model_executor/layers/utils.py
+@@ -487,12 +487,92 @@ def rocm_unquantized_gemm_impl(
+ 
+         return linear_batch_invariant(x, weight, bias)
+ 
+-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
++    from vllm.platforms.rocm import (
++        on_gfx1x,
++        on_gfx9,
++        on_gfx11,
++        on_gfx803,
++        on_gfx950,
++        on_rdna4,
++    )
+ 
+     n = x.numel() // x.size(-1)
+     m = weight.shape[0]
+     k = weight.shape[1]
+ 
++    # rocBLAS ships no tuned fp16 GEMM for gfx803. Every fp16 shape otherwise
++    # falls through to Tensile's generic `_fallback_` library, which is
++    # portability codegen that was never benchmarked for this part -- see
++    # gfx803_gemv.py's module docstring. The three branches below take the
++    # shapes that dominate inference off that fallback; anything they decline
++    # falls through to the paths underneath, unchanged.
++    if (
++        on_gfx803()
++        and n == 1
++        and (bias is None or bias.dtype == torch.float16)
++        and x.dtype == torch.float16
++        and weight.dtype == torch.float16
++        and weight.is_contiguous()
++    ):
++        # Single-token decode. rocBLAS's hand-written (non-Tensile) GEMV beats
++        # the GEMM on every measured shape, lm_head included: 2.91 ms against
++        # 9.51 ms there.
++        from vllm.model_executor.layers.gfx803_gemv import gfx803_skinny_linear
++
++        out = gfx803_skinny_linear(x.reshape(-1), weight, bias).to(x.dtype)
++        return out.reshape(*x.shape[:-1], m)
++
++    if (
++        on_gfx803()
++        and 2 <= n <= 16
++        and bias is None
++        and x.dtype == torch.float16
++        and weight.dtype == torch.float16
++        and weight.is_contiguous()
++        and x.is_contiguous()
++    ):
++        # Decode at a batch of tokens. The tiled GEMM below covers 64
++        # activation rows at once, so at n=8 it computes eight times the output
++        # rows it needs and lands in the compute-bound regime, spending that on
++        # 113 of the 114 weight reads a step makes. This path amortises one
++        # weight read over the whole batch instead
++        # (gfx803_kernels/gfx803_gemv_m.hip) -- worth 2.2x per-step GEMM time
++        # at n=8. The two paths measure about equal at n=16, which is where
++        # this stops being used.
++        from vllm.model_executor.layers.gfx803_gemv_m import gfx803_gemv_m
++
++        out = gfx803_gemv_m(x.reshape(n, k), weight)
++        if out is not None:
++            return out.reshape(*x.shape[:-1], m)
++
++    if (
++        on_gfx803()
++        and n > 1
++        and m % 64 == 0
++        and bias is None
++        and x.dtype == torch.float16
++        and weight.dtype == torch.float16
++        and weight.is_contiguous()
++        and x.is_contiguous()
++    ):
++        # Prefill and chunked prefill. Head-to-head at this model's real shapes
++        # (qkv_proj K=2048/N=2560, o_proj K=2048/N=2048, down_proj
++        # K=6144/N=2048, M=128..2101) this kernel wins every case, by 20-95%,
++        # and by nearly 2x for down_proj at M=2101. The bound is the kernel's
++        # own tile width, BLOCK_N=64 in gfx803_kernels/gfx803_gemm_lib.hip --
++        # an N that is not a multiple of 64 is untested, and every shape in the
++        # target models satisfies it. Resource use is bounded by the
++        # transposed-weight cache in gfx803_prefill_gemm.py.
++        from vllm.model_executor.layers.gfx803_prefill_gemm import (
++            gfx803_prefill_gemm,
++        )
++
++        out = gfx803_prefill_gemm(x.reshape(n, k), weight)
++        # None: the weight is too large to keep a transposed copy of, so fall
++        # through to Tensile.
++        if out is not None:
++            return out.reshape(*x.shape[:-1], m)
++
+     cu_count = num_compute_units()
+ 
+     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
+diff --git a/vllm/platforms/rocm.py b/vllm/platforms/rocm.py
+index b4f98a3..2ea6555 100644
+--- a/vllm/platforms/rocm.py
++++ b/vllm/platforms/rocm.py
+@@ -230,6 +230,7 @@ _ON_GFX90A = "gfx90a" in _GCN_ARCH
+ _ON_GFX942 = "gfx942" in _GCN_ARCH
+ _ON_GFX950 = "gfx950" in _GCN_ARCH
+ _ON_GFX1250 = "gfx1250" in _GCN_ARCH
++_ON_GFX803 = "gfx803" in _GCN_ARCH
+ 
+ _ON_CDNA = any(arch in _GCN_ARCH for arch in ["gfx9", "gfx1250"])
+ # RDNA = gfx11/gfx12 minus the CDNA-classified gfx1250.
+@@ -288,11 +289,13 @@ def _capability_from_gcn_arch(gcn_arch: str) -> tuple[int, int] | None:
+             f"Please file a vLLM issue with your GPU model."
+         )
+ 
+-    if major < 9:
++    # 8 rather than 9: gfx803 (Polaris) is a supported target here, and it
++    # parses to major 8. Upstream's floor assumes no gfx8 part is ever seen.
++    if major < 8:
+         raise ValueError(
+             f"Parsed unknown ROCm architecture from GCN arch '{gcn_arch}': "
+             f"major={major}, minor={minor}. "
+-            f"Major version < 9 is not expected for any supported AMD GPU. "
++            f"Major version < 8 is not expected for any supported AMD GPU. "
+             f"Please file a vLLM issue with your GPU model."
+         )
+ 
+@@ -368,6 +371,10 @@ def on_gfx950() -> bool:
+     return _ON_GFX950
+ 
+ 
++def on_gfx803() -> bool:
++    return _ON_GFX803
++
++
+ def on_cdna() -> bool:
+     return _ON_CDNA
+ 
+@@ -1370,9 +1377,29 @@ class RocmPlatform(Platform):
+     def device_count(cls) -> int:
+         return _rocm_device_count_stateless(getattr(envs, cls.device_control_env_var))
+ 
++    @property
++    def supported_dtypes(self) -> list[torch.dtype]:
++        # gfx803 has no bf16 instruction at all, and the ROCm GEMM fallback that
++        # runs in its place keeps ~bf16 precision in the accumulator: 3.1e-03
++        # relative error on a 1024x1024 matmul, against 3.9e-04 for fp16 and
++        # 1.6e-06 for fp32. A bf16 model therefore generates incoherent text
++        # rather than failing. Leaving bf16 out of this list is what makes auto
++        # dtype resolution land on fp16 (the first entry) with a warning
++        # instead; fp16 is native here, so nothing is given up by it.
++        if on_gfx803():
++            return [torch.float16, torch.float32]
++        return super().supported_dtypes
++
+     @classmethod
+     def check_if_supports_dtype(cls, dtype: torch.dtype):
+         if dtype == torch.bfloat16:  # noqa: SIM102
++            if on_gfx803():
++                raise ValueError(
++                    "Bfloat16 is not supported on gfx803 (Polaris). The card has "
++                    "no bf16 instruction, and the ROCm fallback GEMM keeps ~bf16 "
++                    "precision in its accumulator, which returns wrong output "
++                    "instead of an error. Use float16 instead: --dtype=half."
++                )
+             if not cls.has_device_capability(80):
+                 capability = cls.get_device_capability()
+                 gpu_name = cls.get_device_name()
+diff --git a/vllm/v1/attention/ops/chunked_prefill_paged_decode.py b/vllm/v1/attention/ops/chunked_prefill_paged_decode.py
+index 6ac34eb..18f8334 100644
+--- a/vllm/v1/attention/ops/chunked_prefill_paged_decode.py
++++ b/vllm/v1/attention/ops/chunked_prefill_paged_decode.py
+@@ -14,10 +14,18 @@ from vllm.logger import init_logger
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
++from .gfx803_split_attn import gfx803_split_decode_attention
+ from .prefix_prefill import context_attention_fwd
+ 
+ logger = init_logger(__name__)
+ 
++if current_platform.is_rocm():
++    from vllm.platforms.rocm import on_gfx803
++else:
++
++    def on_gfx803() -> bool:
++        return False
++
+ float8_info = torch.finfo(current_platform.fp8_dtype())
+ 
+ 
+@@ -367,6 +375,50 @@ def chunked_prefill_paged_decode(
+     num_queries_per_kv = num_query_heads // num_kv_heads
+     head_size = query.shape[2]
+ 
++    # Decode's Triton fallback launches only (num_seqs, num_kv_heads)
++    # threadblocks -- two on a 32-CU RX 470 -- and each one loops sequentially
++    # over every KV block. A pure-decode call (every sequence contributing
++    # exactly one token, which is what query.shape[0] == num_seqs asserts) is
++    # served instead by a split-KV kernel whose grid adds a NUM_KV_SPLITS axis.
++    # A mixed prefill+decode batch falls through to the path below, because
++    # gfx803_split_decode_attention has no per-sequence query-length filter.
++    if (
++        on_gfx803()
++        and query.shape[0] == num_seqs
++        and alibi_slopes is None
++        and sliding_window == 0
++        and sinks is None
++        and output_scale is None
++        and "fp8" not in kv_cache_dtype
++    ):
++        # Splits track context length. Two measured points (192 tokens -> 2
++        # splits, 2229 -> 16) bracket the sweep's best result: 16 splits
++        # measured 31.1 tok/s against 22.6 at 2, while 32 regressed to 29.7 as
++        # per-split overhead overtook the added parallelism. Two points do not
++        # make a trustworthy curve, so this scales conservatively rather than
++        # fitting a formula -- re-measure if it stops tracking at the extremes.
++        num_kv_splits = min(32, max(2, 1 << (max_seq_len // 192).bit_length()))
++        # The kernel needs a power-of-two block size no larger than 128; a
++        # non-power-of-two one (Qwen3's 544, say) uses the fallback value the
++        # path below also picks when it cannot take the native layout.
++        split_block_size = min(block_size, 128)
++        if split_block_size & (split_block_size - 1):
++            split_block_size = 32
++        gfx803_split_decode_attention(
++            output=output,
++            query=query,
++            key_cache=key_cache,
++            value_cache=value_cache,
++            block_table=block_table,
++            seq_lens=seq_lens,
++            scale=sm_scale,
++            num_query_heads=num_query_heads,
++            num_queries_per_kv=num_queries_per_kv,
++            block_size=split_block_size,
++            num_kv_splits=num_kv_splits,
++        )
++        return
++
+     # Conversion of FP8 Tensor from uint8 storage to
+     # appropriate torch.dtype for interpretation by Triton
+     if "fp8" in kv_cache_dtype:
+@@ -386,7 +438,12 @@ def chunked_prefill_paged_decode(
+         key_cache = key_cache.view(target_dtype)
+         value_cache = value_cache.view(target_dtype)
+ 
+-    num_queries_per_kv_padded = max(triton.next_power_of_2(num_queries_per_kv), 16)
++    if on_gfx803():
++        num_queries_per_kv_padded = triton.next_power_of_2(num_queries_per_kv)
++    else:
++        num_queries_per_kv_padded = max(
++            triton.next_power_of_2(num_queries_per_kv), 16
++        )
+ 
+     from vllm.platforms.rocm import on_rdna, use_rocm_custom_paged_attention
+ 
+@@ -409,6 +466,18 @@ def chunked_prefill_paged_decode(
+     if not is_pow2 or not has_native_layout:
+         use_custom = False
+ 
++    # gfx803 is sensitive to Triton's default launch choices here. These keep
++    # register and LDS pressure low on the fallback path; waves_per_eu=0 (let
++    # the compiler pick occupancy) measured 0.2% faster decode than the
++    # conservative =1 this started at.
++    triton_launch_kwargs = {}
++    if on_gfx803():
++        triton_launch_kwargs = {
++            "num_warps": 4,
++            "num_stages": 1,
++            "waves_per_eu": 0,
++        }
++
+     if use_custom:
+         _PARTITION_SIZE_ROCM = 256
+         max_num_partitions = (
+@@ -534,5 +603,5 @@ def chunked_prefill_paged_decode(
+             USE_SINKS=sinks is not None,
+             USE_FP8=output_scale is not None,
+             INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
+-            **launch_kwargs,
++            **{**launch_kwargs, **triton_launch_kwargs},
+         )
+diff --git a/vllm/v1/attention/ops/gfx803_split_attn.py b/vllm/v1/attention/ops/gfx803_split_attn.py
+new file mode 100644
+index 0000000..76b4456
+--- /dev/null
++++ b/vllm/v1/attention/ops/gfx803_split_attn.py
+@@ -0,0 +1,456 @@
++"""gfx803 split-KV decode-attention: raises threadblock count from
++(num_seqs, num_kv_heads) to (num_seqs, num_kv_heads, NUM_KV_SPLITS).
++
++kernel_paged_attention_2d (chunked_prefill_paged_decode.py) launches only
++`num_seqs * num_kv_heads` programs -- for this model (num_seqs=1,
++num_kv_heads=2) that's 2 threadblocks on a 32-CU gfx803 GPU, each looping
++sequentially over every KV block in the sequence. Every other kernel in the
++decode step is bandwidth/launch-bound at M=1; this one is the sole kernel
++whose own work item count could trivially scale with hardware width instead
++of being fixed at num_seqs*num_kv_heads. Splits the per-program KV-block
++loop range across a 3rd grid dimension (online-softmax partial per split),
++then merges partials with a standard log-sum-exp combine -- the K/V
++addressing math is copied verbatim from kernel_paged_attention_2d (already
++verified correct on this hardware), the only new logic is the loop-range
++slice and the merge.
++
++Decode-only real-hardware result (Qwen2.5-1.5B-Instruct, ~192-token
++context): NUM_KV_SPLITS=2 measured fastest of {1,2,4,8} (median-of-N
++`vllm bench latency`/isolated decode-throughput trials) -- 62.76 tok/s vs
++61.98 tok/s without this kernel, ~99% of llama.cpp-Vulkan's 63.39 tok/s
++ceiling on the same hardware. See NOTES.md for the full
++investigation, including a real, confirmed, and fixed use-after-free race
++this kernel pair hit during development (not a logic bug -- see the long
++comment at the `_split_reduce_barrier` call site below).
++
++The split kernel itself (`kernel_paged_attention_2d_split`) is now
++Triton-only as a fallback -- the live path is a hand-written HIP kernel
++(`gfx803_attn_split.hip`/`libgfx803attn.so`, ctypes-bridged, same pattern
++as `gfx803_prefill_gemm.py`). Reason: pulling this Triton kernel's
++compiled ISA straight from `~/.triton/cache` found it pinned at 256/256
++VGPR with 637 spilled registers at this model's HEAD_SIZE_PADDED=256 --
++Triton materializes a full-width K/V tile and accumulator per iteration
++with no way to chunk the head dimension (no list comprehensions, no
++tensor slicing, no loop-carried tensor collections in Triton's frontend --
++all three tried and rejected). The HIP kernel processes one KV token at a
++time with a wavefront-cooperative `__shfl_xor` dot-product reduction
++instead of a tile load, so per-thread state never exceeds a handful of
++floats: 61 VGPR, 0 spills, verified bit-for-bit (fp32-rounding-level,
++<3e-5 max abs diff) against this Triton kernel across seq_len 1-4096 and
++NUM_KV_SPLITS 1-32, and 1.88x faster in isolated microbenchmarking at
++this model's real 2229-token decode context. Toggle back to the Triton
++path with `VLLM_GFX803_ATTN_HIP_KERNEL=0` if the HIP path ever needs to
++be ruled out on a real workload.
++"""
++
++import ctypes
++import functools
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def cdiv_fn(x, y):
++    return (x + y - 1) // y
++
++
++@triton.jit
++def kernel_paged_attention_2d_split(
++    partial_out_ptr,  # [num_seqs, num_query_heads, NUM_KV_SPLITS, HEAD_SIZE_PADDED]
++    partial_m_ptr,  # [num_seqs, num_query_heads, NUM_KV_SPLITS]
++    partial_l_ptr,  # [num_seqs, num_query_heads, NUM_KV_SPLITS]
++    query_ptr,  # [num_tokens, num_query_heads, head_size]
++    key_cache_ptr,  # [num_blks, num_kv_heads, head_size // x, blk_size, x]
++    value_cache_ptr,  # [num_blks, num_kv_heads, head_size, blk_size]
++    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
++    seq_lens_ptr,  # [num_seqs]
++    scale,  # float32
++    num_query_heads: tl.constexpr,
++    num_queries_per_kv: tl.constexpr,
++    num_queries_per_kv_padded: tl.constexpr,
++    block_table_stride: tl.int64,
++    query_stride_0: tl.int64,
++    query_stride_1: tl.int64,
++    BLOCK_SIZE: tl.constexpr,
++    PHYSICAL_BLOCK_SIZE: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    HEAD_SIZE_PADDED: tl.constexpr,
++    x: tl.constexpr,
++    stride_k_cache_0: tl.int64,
++    stride_k_cache_1: tl.int64,
++    stride_k_cache_2: tl.int64,
++    stride_k_cache_3: tl.int64,
++    stride_k_cache_4: tl.int64,
++    stride_v_cache_0: tl.int64,
++    stride_v_cache_1: tl.int64,
++    stride_v_cache_2: tl.int64,
++    stride_v_cache_3: tl.int64,
++    NUM_KV_SPLITS: tl.constexpr,
++    HEAD_SLOTS: tl.constexpr,  # num_kv_heads * num_queries_per_kv_padded
++):
++    seq_idx = tl.program_id(0)
++    kv_head_idx = tl.program_id(1)
++    split_id = tl.program_id(2)
++
++    cur_batch_in_all_start_index = seq_idx
++
++    query_head_idx = kv_head_idx * num_queries_per_kv + tl.arange(
++        0, num_queries_per_kv_padded
++    )
++    # slot_idx (unlike query_head_idx) stays < HEAD_SLOTS even for the
++    # masked-off padding lanes of the last kv head -- used for the
++    # partial-buffer address so a masked (unwritten) lane's pointer
++    # arithmetic never aliases the next seq_idx's region.
++    slot_idx = kv_head_idx * num_queries_per_kv_padded + tl.arange(
++        0, num_queries_per_kv_padded
++    )
++    query_offset = (
++        cur_batch_in_all_start_index * query_stride_0
++        + query_head_idx[:, None] * query_stride_1
++    )
++
++    head_mask = query_head_idx < (kv_head_idx + 1) * num_queries_per_kv
++    head_mask = head_mask & (query_head_idx < num_query_heads)
++
++    dim_mask = tl.where(tl.arange(0, HEAD_SIZE_PADDED) < HEAD_SIZE, 1, 0).to(tl.int1)
++
++    Q = tl.load(
++        query_ptr + query_offset + tl.arange(0, HEAD_SIZE_PADDED)[None, :],
++        mask=dim_mask[None, :] & head_mask[:, None],
++        other=0.0,
++    )
++
++    block_table_offset = seq_idx * block_table_stride
++
++    M = tl.full([num_queries_per_kv_padded], float("-inf"), dtype=tl.float32)
++    L = tl.zeros([num_queries_per_kv_padded], dtype=tl.float32)
++    acc = tl.zeros([num_queries_per_kv_padded, HEAD_SIZE_PADDED], dtype=tl.float32)
++
++    seq_len = tl.load(seq_lens_ptr + seq_idx)
++    num_blocks = cdiv_fn(seq_len, BLOCK_SIZE)
++    blocks_per_split = cdiv_fn(num_blocks, NUM_KV_SPLITS)
++    split_start = split_id * blocks_per_split
++
++    offs_n = tl.arange(0, BLOCK_SIZE)
++    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
++
++    # Dynamic-end (start=0) for-loop -- the one pattern already proven
++    # correct on this backend (kernel_paged_attention_2d's own `for j in
++    # range(0, num_blocks)`). A dynamic-START range (`range(split_start,
++    # split_end)`) and an `if`-guard wrapping loop-carried acc/M/L updates
++    # inside a fixed range(0, num_blocks) both produced wrong results on
++    # this ROCm/Triton backend even at NUM_KV_SPLITS=1 (see
++    # NOTES.md) -- likely a codegen issue with either dynamic
++    # loop start or with predicated loop-carried state, not the split math
++    # itself. Iterate 0..blocks_per_split unconditionally, compute the real
++    # block index by offsetting inside the body instead. j can run past
++    # num_blocks-1 only on the last split (when blocks_per_split doesn't
++    # evenly divide num_blocks); j_safe clamps the block-table read so that
++    # tail overrun never reads out of the table, while seq_mask (computed
++    # from the unclamped j) is already what makes such tail blocks
++    # contribute nothing -- exactly the same guarantee the original,
++    # proven-correct kernel relies on for its own final partial block.
++    for jj in range(0, blocks_per_split):
++        j = split_start + jj
++        j_safe = tl.minimum(j, num_blocks - 1)
++        start_n = j_safe * BLOCK_SIZE
++        abs_token_idx = start_n + offs_n
++        l_block_idx = abs_token_idx // PHYSICAL_BLOCK_SIZE
++        p_block_idx = tl.load(block_tables_ptr + block_table_offset + l_block_idx)
++        internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
++
++        k_offset = (
++            p_block_idx[None, :] * stride_k_cache_0
++            + kv_head_idx * stride_k_cache_1
++            + (offs_d[:, None] // x) * stride_k_cache_2
++            + internal_offsets[None, :] * stride_k_cache_3
++            + (offs_d[:, None] % x) * stride_k_cache_4
++        )
++        v_offset = (
++            p_block_idx[:, None] * stride_v_cache_0
++            + kv_head_idx * stride_v_cache_1
++            + offs_d[None, :] * stride_v_cache_2
++            + internal_offsets[:, None] * stride_v_cache_3
++        )
++
++        K = tl.load(
++            key_cache_ptr + k_offset, mask=dim_mask[:, None], other=0.0,
++            eviction_policy="evict_last",
++        )
++        V = tl.load(
++            value_cache_ptr + v_offset, mask=dim_mask[None, :], other=0.0,
++            eviction_policy="evict_last",
++        )
++
++        seq_offset = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++        boundary = tl.full([BLOCK_SIZE], seq_len, dtype=tl.int32)
++        seq_mask = seq_offset[None, :] < boundary
++
++        qk = scale * tl.dot(Q, K)
++        S = tl.where(head_mask[:, None] & seq_mask, qk, float("-inf"))
++
++        m_j = tl.maximum(M, tl.max(S, axis=1))
++        p = tl.exp(S - m_j[:, None])
++        p = tl.where(m_j[:, None] == float("-inf"), 0.0, p)
++        l_j = tl.sum(p, axis=1)
++        alpha = tl.exp(M - m_j)
++        alpha = tl.where(float("-inf") == M, 0.0, alpha)
++        acc = acc * alpha[:, None]
++        L = L * alpha + l_j
++        M = m_j
++        acc += tl.dot(p.to(V.dtype), V)
++
++    out_base = (
++        seq_idx * HEAD_SLOTS * NUM_KV_SPLITS
++        + slot_idx * NUM_KV_SPLITS
++        + split_id
++    )
++    tl.store(
++        partial_out_ptr
++        + out_base[:, None] * HEAD_SIZE_PADDED
++        + tl.arange(0, HEAD_SIZE_PADDED)[None, :],
++        acc,
++        mask=dim_mask[None, :] & head_mask[:, None],
++    )
++    tl.store(partial_m_ptr + out_base, M, mask=head_mask)
++    tl.store(partial_l_ptr + out_base, L, mask=head_mask)
++
++
++@triton.jit
++def kernel_paged_attention_2d_reduce(
++    output_ptr,  # [num_tokens, num_query_heads, head_size]
++    partial_out_ptr,
++    partial_m_ptr,
++    partial_l_ptr,
++    output_stride_0: tl.int64,
++    output_stride_1: tl.int64,
++    num_queries_per_kv: tl.constexpr,
++    num_queries_per_kv_padded: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    HEAD_SIZE_PADDED: tl.constexpr,
++    NUM_KV_SPLITS: tl.constexpr,
++    HEAD_SLOTS: tl.constexpr,
++):
++    seq_idx = tl.program_id(0)
++    head_idx = tl.program_id(1)
++
++    dim_mask = tl.where(tl.arange(0, HEAD_SIZE_PADDED) < HEAD_SIZE, 1, 0).to(tl.int1)
++
++    # must match kernel_paged_attention_2d_split's slot_idx mapping exactly:
++    # slot = kv_head_idx * num_queries_per_kv_padded + local_lane, where
++    # kv_head_idx = head_idx // num_queries_per_kv, local_lane = head_idx %
++    # num_queries_per_kv.
++    kv_head_idx = head_idx // num_queries_per_kv
++    local_lane = head_idx % num_queries_per_kv
++    slot_idx = kv_head_idx * num_queries_per_kv_padded + local_lane
++
++    base = seq_idx * HEAD_SLOTS * NUM_KV_SPLITS + slot_idx * NUM_KV_SPLITS
++    splits = tl.arange(0, NUM_KV_SPLITS)
++    m_vals = tl.load(partial_m_ptr + base + splits)
++    l_vals = tl.load(partial_l_ptr + base + splits)
++
++    m_final = tl.max(m_vals, axis=0)
++    alpha = tl.exp(m_vals - m_final)
++    alpha = tl.where(m_vals == float("-inf"), 0.0, alpha)
++    l_final = tl.sum(l_vals * alpha, axis=0)
++
++    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
++    part = tl.load(
++        partial_out_ptr
++        + (base + splits)[:, None] * HEAD_SIZE_PADDED
++        + offs_d[None, :],
++        mask=dim_mask[None, :],
++        other=0.0,
++    )
++    acc = tl.sum(part * alpha[:, None], axis=0)
++
++    acc = acc / (l_final + 1e-10)
++
++    output_offset = seq_idx * output_stride_0 + head_idx * output_stride_1
++    tl.store(
++        output_ptr + output_offset + tl.arange(0, HEAD_SIZE_PADDED),
++        acc,
++        mask=dim_mask,
++    )
++
++
++# partial_out/m/l are never freed once allocated -- see the long comment at
++# the call site for why: this hardware's caching allocator does not reliably
++# defer reuse of a just-freed buffer until the GPU has actually finished an
++# async kernel still reading it, so a function-local torch.empty() here is a
++# real (confirmed, reproduced) use-after-free race. Keyed by the exact shape
++# tuple so a change in NUM_KV_SPLITS/model shape gets a fresh buffer instead
++# of reusing a wrongly-sized one. Also gives every call after the first a
++# static buffer address, which CUDA-graph capture/replay needs anyway.
++_PARTIAL_BUFFERS: dict[tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
++
++
++def _get_partial_buffers(num_seqs, head_slots, num_kv_splits, head_size_padded, device):
++    key = (num_seqs, head_slots, num_kv_splits, head_size_padded)
++    bufs = _PARTIAL_BUFFERS.get(key)
++    if bufs is None:
++        n = num_seqs * head_slots * num_kv_splits
++        bufs = (
++            torch.empty(n, head_size_padded, dtype=torch.float32, device=device),
++            torch.empty(n, dtype=torch.float32, device=device),
++            torch.empty(n, dtype=torch.float32, device=device),
++        )
++        _PARTIAL_BUFFERS[key] = bufs
++    return bufs
++
++
++_ATTN_LIB_PATH = __file__.rsplit("/", 1)[0] + "/libgfx803attn.so"
++_USE_HIP_ATTN_KERNEL = os.environ.get("VLLM_GFX803_ATTN_HIP_KERNEL", "1") != "0"
++
++
++@functools.lru_cache(maxsize=1)
++def _attn_lib() -> ctypes.CDLL:
++    lib = ctypes.CDLL(_ATTN_LIB_PATH, mode=ctypes.RTLD_GLOBAL)
++    lib.gfx803_attn_split_launch.argtypes = [
++        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # partial_out/m/l
++        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # query/key_cache/value_cache
++        ctypes.c_void_p, ctypes.c_void_p,  # block_tables, seq_lens
++        ctypes.c_float,  # scale
++        ctypes.c_int, ctypes.c_int, ctypes.c_int,  # num_seqs, num_kv_heads, num_query_heads
++        ctypes.c_int, ctypes.c_int,  # num_queries_per_kv, num_queries_per_kv_padded
++        ctypes.c_int,  # block_table_stride
++        ctypes.c_longlong, ctypes.c_longlong,  # query_stride_0/1
++        ctypes.c_int,  # physical_block_size
++        ctypes.c_int, ctypes.c_int, ctypes.c_int,  # head_size, head_size_padded, x
++        ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
++        ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
++        ctypes.c_int, ctypes.c_int,  # num_kv_splits, head_slots
++        ctypes.c_void_p,  # stream
++    ]
++    lib.gfx803_attn_split_launch.restype = None
++    return lib
++
++
++def gfx803_split_decode_attention(
++    output: torch.Tensor,
++    query: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    block_table: torch.Tensor,
++    seq_lens: torch.Tensor,
++    scale: float,
++    num_query_heads: int,
++    num_queries_per_kv: int,
++    block_size: int,
++    num_kv_splits: int,
++) -> None:
++    """Decode-only (query_len==1 per seq), no ALIBI/sliding-window/sinks/fp8 --
++    the subset actually exercised by this model. Caller must fall back to
++    kernel_paged_attention_2d for anything outside that (prefill, chunked
++    prefill, or a model/config using those features).
++    """
++    assert num_kv_splits & (num_kv_splits - 1) == 0, "NUM_KV_SPLITS must be a power of 2 (tl.arange constraint)"
++    num_seqs = seq_lens.shape[0]
++    num_kv_heads = key_cache.shape[1]
++    head_size = key_cache.shape[2] * key_cache.shape[4]
++    head_size_padded = triton.next_power_of_2(head_size)
++    x = key_cache.shape[4]
++    real_block_size = value_cache.shape[3]
++    num_queries_per_kv_padded = max(triton.next_power_of_2(num_queries_per_kv), 16)
++
++    # query_head_idx = kv_head_idx * num_queries_per_kv + arange(0, padded) can
++    # reach (num_kv_heads-1)*num_queries_per_kv + padded - 1 for the masked-off
++    # (unwritten) lanes of the last kv head -- out_base's address arithmetic
++    # still forms a pointer for those lanes even though the store is masked,
++    # so the buffer must cover that range, not just num_query_heads.
++    head_slots = num_kv_heads * num_queries_per_kv_padded
++    partial_out, partial_m, partial_l = _get_partial_buffers(
++        num_seqs, head_slots, num_kv_splits, head_size_padded, query.device
++    )
++
++    if _USE_HIP_ATTN_KERNEL:
++        _attn_lib().gfx803_attn_split_launch(
++            partial_out.data_ptr(), partial_m.data_ptr(), partial_l.data_ptr(),
++            query.data_ptr(), key_cache.data_ptr(), value_cache.data_ptr(),
++            block_table.data_ptr(), seq_lens.data_ptr(),
++            scale,
++            num_seqs, num_kv_heads, num_query_heads,
++            num_queries_per_kv, num_queries_per_kv_padded,
++            block_table.stride(0),
++            query.stride(0), query.stride(1),
++            real_block_size,
++            head_size, head_size_padded, x,
++            key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
++            key_cache.stride(3), key_cache.stride(4),
++            value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
++            value_cache.stride(3),
++            num_kv_splits, head_slots,
++            torch.cuda.current_stream().cuda_stream,
++        )
++    else:
++        kernel_paged_attention_2d_split[(num_seqs, num_kv_heads, num_kv_splits)](
++            partial_out_ptr=partial_out,
++            partial_m_ptr=partial_m,
++            partial_l_ptr=partial_l,
++            query_ptr=query,
++            key_cache_ptr=key_cache,
++            value_cache_ptr=value_cache,
++            block_tables_ptr=block_table,
++            seq_lens_ptr=seq_lens,
++            scale=scale,
++            num_query_heads=num_query_heads,
++            num_queries_per_kv=num_queries_per_kv,
++            num_queries_per_kv_padded=num_queries_per_kv_padded,
++            block_table_stride=block_table.stride(0),
++            query_stride_0=query.stride(0),
++            query_stride_1=query.stride(1),
++            BLOCK_SIZE=block_size,
++            PHYSICAL_BLOCK_SIZE=real_block_size,
++            HEAD_SIZE=head_size,
++            HEAD_SIZE_PADDED=head_size_padded,
++            x=x,
++            stride_k_cache_0=key_cache.stride(0),
++            stride_k_cache_1=key_cache.stride(1),
++            stride_k_cache_2=key_cache.stride(2),
++            stride_k_cache_3=key_cache.stride(3),
++            stride_k_cache_4=key_cache.stride(4),
++            stride_v_cache_0=value_cache.stride(0),
++            stride_v_cache_1=value_cache.stride(1),
++            stride_v_cache_2=value_cache.stride(2),
++            stride_v_cache_3=value_cache.stride(3),
++            NUM_KV_SPLITS=num_kv_splits,
++            HEAD_SLOTS=head_slots,
++            num_warps=4,
++            num_stages=1,
++        )
++
++    # Without this, the reduce kernel intermittently reads corrupted
++    # partial_out/m/l -- and, worse, the corruption reaches *outside* those
++    # buffers (a canary tensor allocated purely to bracket the call and
++    # never touched by either kernel gets clobbered too). Reproduces even
++    # though both kernels are individually clean in isolation and nominally
++    # run stream-ordered back-to-back -- a real launch-sequencing hazard on
++    # this ROCm/gfx803 backend, not a logic bug in either kernel (verified:
++    # a host `torch.cuda.synchronize()` between the two launches eliminates
++    # it completely, but that op is illegal during CUDA graph capture --
++    # `hipErrorStreamCaptureUnsupported`, confirmed directly on this stack.
++    # A same-stream event record+wait eliminates it too and IS legal during
++    # capture, confirmed directly -- use that instead.
++    _split_reduce_barrier = torch.cuda.Event()
++    _split_reduce_barrier.record()
++    torch.cuda.current_stream().wait_event(_split_reduce_barrier)
++
++    kernel_paged_attention_2d_reduce[(num_seqs, num_query_heads)](
++        output_ptr=output,
++        partial_out_ptr=partial_out,
++        partial_m_ptr=partial_m,
++        partial_l_ptr=partial_l,
++        output_stride_0=output.stride(0),
++        output_stride_1=output.stride(1),
++        num_queries_per_kv=num_queries_per_kv,
++        num_queries_per_kv_padded=num_queries_per_kv_padded,
++        HEAD_SIZE=head_size,
++        HEAD_SIZE_PADDED=head_size_padded,
++        NUM_KV_SPLITS=num_kv_splits,
++        HEAD_SLOTS=head_slots,
++        num_warps=4,
++        num_stages=1,
++    )
+diff --git a/vllm/v1/attention/ops/prefix_prefill.py b/vllm/v1/attention/ops/prefix_prefill.py
+index f41e2a7..4f5cb4d 100644
+--- a/vllm/v1/attention/ops/prefix_prefill.py
++++ b/vllm/v1/attention/ops/prefix_prefill.py
+@@ -20,6 +20,13 @@ NUM_WARPS = 4 if current_platform.is_rocm() else 8
+ IS_TURING = current_platform.get_device_capability() == (7, 5)
+ float8_info = torch.finfo(current_platform.fp8_dtype())
+ 
++if current_platform.is_rocm():
++    from vllm.platforms.rocm import on_gfx803
++else:
++
++    def on_gfx803() -> bool:
++        return False
++
+ 
+ # Here's an example autotuner config for this kernel. This config does provide
+ # a performance improvement, but dramatically increases first call latency in
+@@ -1001,14 +1008,25 @@ def context_attention_fwd(
+ 
+     max_seq_len = 0 if max_seq_len is None else max_seq_len
+     extra_kargs: dict[str, Any] = {}
+-    if current_platform.is_rocm():
+-        extra_kargs = {}
++    if on_gfx803():
++        extra_kargs = {"waves_per_eu": 1}
+ 
+     real_block_size = v_cache.shape[3]
+     # _paged_kv_cache_offsets resolves context tokens against PHYSICAL_BLOCK_SIZE
+     # individually, so tiles need not divide the page size.
+     BLOCK_M = 128
+     BLOCK_N = 64
++
++    # The 128x64 tile above needs about 80 KB of shared memory for this
++    # kernel's Q/K/V/accumulator layout, which overflows the 64 KB per-CU
++    # limit on parts like gfx803 -- triton.runtime.errors.OutOfResources at
++    # launch. Choose the tile by the device's actual LDS capacity rather than
++    # by an arch check, so any 64 KB part reaching this head_dim/block_size
++    # combination is covered.
++    if torch.cuda.get_device_properties(q.device).shared_memory_per_block <= 65536:
++        BLOCK_M = 32
++        BLOCK_N = 32
++
+     TRITON_BLOCK_SIZE = 32
+     num_unroll_cache = 4
+     if current_platform.is_rocm():
+diff --git a/vllm/v1/attention/ops/triton_decode_attention.py b/vllm/v1/attention/ops/triton_decode_attention.py
+index 73a2f3e..648e854 100644
+--- a/vllm/v1/attention/ops/triton_decode_attention.py
++++ b/vllm/v1/attention/ops/triton_decode_attention.py
+@@ -50,6 +50,12 @@ from vllm.triton_utils import (
+ )
+ 
+ is_hip_ = current_platform.is_rocm()
++if is_hip_:
++    from vllm.platforms.rocm import on_gfx803
++else:
++
++    def on_gfx803() -> bool:
++        return False
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -239,7 +245,7 @@ def _decode_att_m_fwd(
+     v_scale,
+     sliding_window=0,
+ ):
+-    BLOCK = 64 if not is_hip_ else 8
++    BLOCK = 64 if not is_hip_ else (16 if on_gfx803() else 8)
+ 
+     NUM_KV_SPLITS = num_kv_splits
+     Lk = k_buffer.shape[-1]
+@@ -252,7 +258,9 @@ def _decode_att_m_fwd(
+ 
+     num_warps = 4
+     if kv_group_num != 1:
+-        num_warps = 1 if is_hip_ else 2
++        # gfx803's wave64 SIMDs lose to the 1-warp setting the other non-NVIDIA
++        # targets use here, so it keeps the 4 this function already defaults to.
++        num_warps = 4 if on_gfx803() else (1 if is_hip_ else 2)
+ 
+     BLOCK_DMODEL = triton.next_power_of_2(Lk)
+     BLOCK_DV = triton.next_power_of_2(Lv)
+@@ -287,7 +295,7 @@ def _decode_att_m_fwd(
+         PAGE_SIZE=page_size,
+         logit_cap=logit_cap,
+         num_warps=num_warps,
+-        num_stages=2,
++        num_stages=1 if on_gfx803() else 2,
+         Lk=Lk,
+         Lv=Lv,
+         SLIDING_WINDOW=sliding_window,
+@@ -631,9 +639,15 @@ def _decode_grouped_att_m_fwd(
+     extra_kargs = {}
+     num_stages = 2
+     if is_hip_:
+-        # https://rocm.docs.amd.com/en/latest/how-to/rocm-for-ai/inference-optimization/workload.html#mi300x-triton-kernel-performance-optimization
+-        # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
+-        extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
++        # matrix_instr_nonkdim and kpack steer MFMA codegen, and the
++        # waves_per_eu value here was tuned for matrix-core parts. gfx803 has
++        # neither, so it takes the backend's own defaults instead.
++        if not on_gfx803():
++            extra_kargs = {
++                "waves_per_eu": 1,
++                "matrix_instr_nonkdim": 16,
++                "kpack": 2,
++            }
+         num_stages = 1
+     elif not is_hip_ and BLOCK_DMODEL >= 1024:
+         # Avoid shared memory overflow on NVIDIA when BLOCK_DMODEL is large
+@@ -826,7 +840,7 @@ def _decode_softmax_reducev_fwd(
+         Lv=Lv,
+         SLIDING_WINDOW=sliding_window,
+         num_warps=4,
+-        num_stages=2,
++        num_stages=1 if on_gfx803() else 2,
+         **extra_kargs,
+     )
+ 
+diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+index 4e53414..2b8b7de 100644
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -151,6 +151,13 @@ def _gfx1100_split_kv_segments(head_size_padded, grid_fill, sliding_window):
+         segments *= 8
+     return min(segments, 128)
+ 
++if current_platform.is_rocm():
++    from vllm.platforms.rocm import on_gfx803
++else:
++
++    def on_gfx803() -> bool:
++        return False
++
+ 
+ @triton.jit
+ def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
+@@ -982,7 +989,7 @@ def _get_tile_size(
+ 
+     # Default behavior
+     if is_prefill:
+-        return 32
++        return 16 if on_gfx803() else 32
+     # Note: tile size must be at least 32 for fp8 (element_size == 1).
+     return 16 if element_size >= 2 else 32
+ 
+@@ -1469,6 +1476,10 @@ def unified_attention(
+         launch_kwargs["num_warps"] = launch_num_warps
+     if launch_num_stages is not None:
+         launch_kwargs["num_stages"] = launch_num_stages
++    # gfx803 is sensitive to Triton's default launch choices here; these keep
++    # register and LDS pressure low.
++    if on_gfx803():
++        launch_kwargs.update(num_warps=4, num_stages=1, waves_per_eu=1)
+ 
+     k_align, v_align, v_cache_delta = 1, 1, 0
+     if k_scale_cache is not None and not use_td:
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index c51dce7..8201b35 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -982,6 +982,23 @@ class WorkerProc:
+                 for mq in queues_to_shutdown:
+                     if mq is not None:
+                         mq.shutdown()
++
++                # The parent is gone, so if a peer died as well,
++                # destroy_distributed_environment() can block here forever and
++                # the process never releases its VRAM. On gfx803 only (where
++                # this was seen), allow 5s for a clean exit, then force one.
++                from vllm.platforms import current_platform
++
++                if current_platform.is_rocm():
++                    from vllm.platforms.rocm import on_gfx803
++
++                    if on_gfx803():
++                        time.sleep(5.0)
++                        logger.warning_once(
++                            "WorkerProc shutdown hung after parent death; "
++                            "forcing exit."
++                        )
++                        os._exit(1)
+             except Exception as e:
+                 logger.warning("Death monitoring error: %s", e)
+ 

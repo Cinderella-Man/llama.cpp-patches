@@ -17,6 +17,11 @@ PyTorch's ROCm build compiled for Polaris cards (gfx803): the right wave size, a
 
 - `gfx803-c10-warp-size-wave64`: regenerated against the pinned commit with both changes. The source version declared 11 lines in a 16-line hunk, so `patch` applied only the `C10_WARP_SIZE_INTERNAL()` change and dropped the `C10_WARP_SIZE_LOWER/UPPER_BOUND` one, while its check still passed.
 
+## Next: release/2.14 head
+
+[next/](next) holds both patches ported to ROCm/pytorch `54d3518b6fe3` (release/2.14 on 2026-12-08, the torch
+vLLM 0.35 requires), with its own [BASE](next/BASE); both merge unchanged and apply there. Not yet built or run.
+
 ## Apply
 
 ```bash

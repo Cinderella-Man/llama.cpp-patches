@@ -35,7 +35,9 @@ def driver_run(drv, arg, label, shell="sh"):
     return ok
 
 fails = 0
-base = lambda f: open(os.path.join(repo, f)).read().split()[0]
+_over = {'ROCm/rocm-systems/BASE': 'REF_ROCM_SYSTEMS', 'ROCm/rocm-libraries/BASE': 'REF_ROCM_LIBRARIES',
+         'ROCm/pytorch/BASE': 'REF_PYTORCH', 'triton-lang/triton/BASE': 'REF_TRITON'}
+base = lambda f: os.environ.get(_over.get(f, ''), '') or open(os.path.join(repo, f)).read().split()[0]
 
 # ROCm/rocm-systems: drivers take the repository root
 d = os.path.join(repo, "ROCm/rocm-systems/patches")

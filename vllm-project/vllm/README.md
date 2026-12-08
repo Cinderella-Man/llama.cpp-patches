@@ -16,6 +16,12 @@ vLLM 0.29.0 on Polaris cards (gfx803), fp16 only (gfx803 has no bf16): its own G
 
 - The worker's forced exit 5 s after its parent dies (`multiproc_executor.py`) runs only on gfx803; the source forced it on every platform, NVIDIA included.
 
+## Next: vLLM 0.35
+
+[next/](next) holds the patch ported to vLLM `v0.35.0` (`4cc0dd4`), with its own [BASE](next/BASE): four
+conflicts, resolved as its header says. vLLM 0.35 requires torch 2.14.0, which pairs with the PyTorch and Triton
+`next/` sets. Not yet built or run.
+
 ## Apply
 
 ```bash

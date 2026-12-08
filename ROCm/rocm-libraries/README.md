@@ -18,6 +18,12 @@ Correct GEMMs from rocBLAS on Polaris cards (gfx803): AMD's rocBLAS has no gfx80
 
 Nothing: as in the source repository.
 
+## Next: ROCm 10.2
+
+[next/](next) holds the same three patches ported to rocm-libraries `8faffed0f978` (release/therock-10.2), with
+its own [BASE](next/BASE); all merge unchanged and apply there (checked 2026-12-08); the `r9nano` logic folder
+still exists. Not yet built or run.
+
 ## Apply
 
 `wgm-miscompute-source.sh` and `tensile-gfx803-fp16-nond16.sh` take the rocm-libraries root, `small-gemm-assembly-miscompute.sh` takes `projects/rocblas`; copy `patches/r9nano_Cijk_Ailk_Bljk_HB.yaml` to `projects/rocblas/library/src/blas3/Tensile/Logic/asm_full/r9nano/`, then build rocBLAS for `gfx803` (`rmake.py -a gfx803 --no_hipblaslt`).

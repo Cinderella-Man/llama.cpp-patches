@@ -19,6 +19,19 @@ Triton kernels (vLLM's attention among them) compiled and run on Polaris cards (
 
 Nothing: as in the source repository.
 
+## Next: Triton 3.9 (PyTorch 2.14's pin)
+
+[next/](next) holds the four patches ported to triton-lang/triton `0a6e13e6e31f` (release/3.9.x, the commit
+ROCm/pytorch release/2.14 pins), with its own [BASE](next/BASE); all apply there (checked 2026-12-08). Not yet
+built or run.
+
+- `gfx803-vdot-gate`: Triton 3.9 has no RDNA1/RDNA2 family and adds RDNA4m. `supportsVDot()` is now false for
+  GCN3 alone, so the patch changes nothing on a card upstream supports (the version above also turned the packed
+  path off on gfx906, copying Triton 3.6's list). `isLegalFMAForm` keeps 3.9's i8 rule (no `k % 4` test) inside
+  the guard.
+- Every `switch` on the ISA family in 3.9's AMD backend has a `default:` or handles GCN3, so the added family
+  passes `-Werror`.
+
 ## Apply
 
 In this order (as the source's build does):
