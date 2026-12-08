@@ -1,4 +1,4 @@
-summary="Vulkan: no crash at exit with NVIDIA's 615 driver (devices released before the driver unloads)"
+summary="Vulkan: no crash at exit with NVIDIA's 615 driver (devices released before the driver dismantles its shader compiler)"
 backend="vulkan"
 status="stable"
 depends=""

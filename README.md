@@ -20,7 +20,7 @@ the badge above is green when every patch still applies, builds, and passes llam
 |---|---|---|---|
 | [vulkan-iq-mmvq](patches/vulkan-iq-mmvq) | Vulkan: faster generation for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL models | Qwen3.8-27B UD-IQ3_XXS on an RTX 3080: 36 → 45 tokens/s (CUDA: 47) | stable |
 | [vulkan-allreduce-shared-vram](patches/vulkan-allreduce-shared-vram) | Vulkan, `-sm tensor`: the cards add their results in each other's video memory, not in system RAM | Tesla V100 + RTX 3090: prompts +18 %; RTX 3080 + Radeon RX 470 after a 32K prompt: 7 → 22 tokens/s | stable, needs a driver option |
-| [vulkan-early-exit](patches/vulkan-early-exit) | Vulkan: no crash when llama.cpp exits on NVIDIA's 615 driver | RTX 2060 + RTX 3060: 3 crashes in 4 runs → 0 | stable |
+| [vulkan-early-exit](patches/vulkan-early-exit) | Vulkan: no crash when llama.cpp exits on NVIDIA's 615 driver | RTX 3090, empty shader cache: 9 crashes in 80 runs → 0 in 30; `llama-bench` 2 in 10 → 0 | stable |
 | [cuda-allreduce-lanes](patches/cuda-allreduce-lanes) | CUDA, `-sm tensor`: prompts at NCCL's speed and generation at llama.cpp's own all-reduce speed, together | Tesla V100 + RTX 3090: prompts 726 tokens/s (llama.cpp's own: 647), generation 34.7 (NCCL: 33.2) | stable |
 | [tp-async-allreduce](patches/tp-async-allreduce) | CUDA, `-sm tensor` on two cards: the cards exchange results while they compute (Qwen3.5 / 3.8 models) | Tesla V100 + RTX 3090: prompts +9 %; two RTX 3090s: +1 to 5 % | stable |
 | [tp-split-warning](patches/tp-split-warning) | `-sm tensor`: a warning, with a split that fits, when your cards have different free memory | two RTX 3090s, one partly in use: the suggested split runs | stable |
