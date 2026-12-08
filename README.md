@@ -20,6 +20,7 @@ Cloned this when it was `llama.cpp-patches`? `git pull` still works, and the old
 
 ## License
 
-Each folder's patches are under the license of the project they change (llama.cpp: MIT; ROCm's rocm-systems and
-rocm-libraries: their projects' licenses, mostly MIT; PyTorch: BSD-3-Clause; Triton: MIT; vLLM: Apache-2.0). The repository's own scripts
+Each folder's patches are under the license of the project they change (llama.cpp: MIT; ROCm: the license of the
+subproject each patch changes, MIT for CLR, HIP, rocBLAS and Tensile, University of Illinois/NCSA for ROCR-Runtime;
+PyTorch: BSD-3-Clause; Triton: MIT; vLLM: Apache-2.0). The repository's own scripts
 and pages are MIT ([LICENSE](LICENSE)).
