@@ -1,0 +1,58 @@
+From acbc38afe6b2eab028604d6b16aa88d75b92fb4e Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 02:33:03 +0100
+Subject: [PATCH] llama: LLAMA_N_OUTPUTS_MAX: plan fewer rows of logits than
+ one per batch token (frees GBs for big batches)
+
+The worst-case graph reserves one row of logits per token of a batch on the device that holds the output layer
+(n_outputs_max defaults to n_batch). With a 248K vocabulary and 2048-token batches that is 2 GB of video memory, which
+a chat never uses: it reads one row per sequence. llama_context_params has n_outputs_max, but no tool sets it.
+
+LLAMA_N_OUTPUTS_MAX=<n> lowers it when the caller leaves it at 0: never below n_seq_max, ignored for embeddings and
+encoder models. A batch that asks for more outputs than the cap (llama-perplexity, for example) now fails in decode with
+a message instead of the assert in output_reserve. Without the variable nothing changes.
+---
+ src/llama-context.cpp | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e4436..24a4cddba 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -321,6 +321,20 @@ llama_context::llama_context(
+     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+ 
+     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
++    // LLAMA_N_OUTPUTS_MAX=<n>: at most n outputs (rows of logits) per batch instead of one per token of a batch. The
++    // worst-case plan otherwise keeps one row per token on the device of the output layer: at 2048-token batches and a
++    // 248K vocabulary, 2 GB of video memory that a chat (one row per sequence, a few more with speculative decoding)
++    // never uses. Never below the number of sequences; ignored for embeddings. A batch that asks for more rows (e.g.
++    // llama-perplexity) fails with a message.
++    if (params.n_outputs_max == 0 && !llama_model_has_encoder(&model) && !params.embeddings) {
++        if (const char * e = getenv("LLAMA_N_OUTPUTS_MAX")) {
++            const uint32_t v = std::max<uint32_t>((uint32_t) std::max(atol(e), 0L), cparams.n_seq_max);
++            if (v > 0 && v < cparams.n_outputs_max) {
++                cparams.n_outputs_max = v;
++                LLAMA_LOG_INFO("%s: LLAMA_N_OUTPUTS_MAX: at most %u outputs per batch\n", __func__, v);
++            }
++        }
++    }
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+ 
+@@ -2242,6 +2256,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         return -1;
+     }
+ 
++    if (n_outputs_all > cparams.n_outputs_max) {
++        LLAMA_LOG_ERROR("%s: the batch asks for %u outputs, more than n_outputs_max = %u (LLAMA_N_OUTPUTS_MAX?)\n",
++                __func__, n_outputs_all, cparams.n_outputs_max);
++        return -1;
++    }
++
+     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
+         LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+         return -1;
+-- 
+2.53.0
+

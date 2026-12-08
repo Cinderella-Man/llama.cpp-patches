@@ -6,5 +6,6 @@ cuda-allreduce-lanes
 tp-async-allreduce
 tp-split-warning
 cuda-allreduce-q8
+llama-outputs-cap
 sched-offload-peer
 offload-peer-vramshare

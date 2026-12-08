@@ -1,0 +1,5 @@
+summary="Plan a few rows of logits per batch instead of one per token: frees up to GBs of video memory for bigger prompt batches or more layers"
+backend="any"
+status="experimental"
+depends=""
+switches="LLAMA_N_OUTPUTS_MAX=<rows>"

@@ -20,13 +20,18 @@ RTX 3080 12 GB in a PCIe 3.0 x4 chipset slot + Radeon RX 470 4 GB, Qwen3.8-27B U
 
 | the copy of the RX 470's weights | prompt (2,048) | generation |
 |---|---|---|
-| through pinned system RAM (sched-offload-peer alone) | 716-726 | 24.6 |
-| **through VRAMShare** | 713-719 | 24.2-24.4 |
-| **through VRAMShare, overlapped with compute** | 727-739 | 24.2-24.4 |
+| through pinned system RAM (sched-offload-peer alone) | 859 | 24.6 |
+| **through VRAMShare** | 865 | 24.4 |
+| **through VRAMShare, overlapped with compute** | 882-888 | 24.3 |
 
-On this machine the gain is small. The fast card's PCIe 3.0 x4 slot caps both routes near 2.9 GB/s. The overlap can
-hide only the first two layers' copies behind the fast card's own layers: each later layer's copy (~230 MB, ~80 ms)
-is longer than that layer's compute (~27 ms), and a bigger ring doesn't fit the 12 GB card. Where a layer's copy is
+With 3,072-token batches (`LLAMA_N_OUTPUTS_MAX=64 -b 3072 -ub 3072`, a 3,072-token prompt): 1,005 through RAM, 1,018
+through VRAMShare overlapped. In llama-server (the line below, a 3,301-token prompt): 704-719 through RAM, 719-729
+through VRAMShare overlapped.
+
+On this machine the gain is small (+1 to +3 %). The fast card's PCIe 3.0 x4 slot caps both routes near 2.9 GB/s. The
+overlap can hide only the first two layers' copies behind the fast card's own layers: each later layer's copy
+(~230 MB, ~80 ms) is longer than that layer's compute (~27 ms), and a bigger ring doesn't fit the 12 GB card. At
+4,096-token batches the ring doesn't fit next to the bigger working memory. Where a layer's copy is
 shorter than its compute (a faster link), the overlap hides nearly all of it. That case is not measured yet. Perplexity
 was identical in every arm.
 
