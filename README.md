@@ -74,7 +74,8 @@ git switch master && git pull
 ```
 
 `--branch patched` resets the branch `patched` to the newest master first, so no old commits stay on it. A patch that
-is already on the branch is skipped.
+is already on the branch is skipped. When a patch was updated here and an older version of it is on your branch,
+`apply.sh` says so and shows the command for a fresh branch.
 
 ### When a patch does not apply
 
@@ -94,7 +95,9 @@ Each patch was built, checked against llama.cpp's own tests or a perplexity run,
 
 ## For maintainers
 
-- `series` is the order in which patches apply; each folder's `META` gives its summary, status and what it needs.
+- `series` is the order in which patches apply; each folder's `META` gives its summary, status, what it needs, and
+  (`formerly`) earlier titles of its commits, so `apply.sh` recognises an older version on a reader's branch. A patch
+  counts as applied when `git patch-id` of each of its files matches a commit on the branch.
 - `tools/refresh.sh LLAMA_DIR` carries every patch to llama.cpp's newest master and writes the patch files and `BASE`
   again. On a conflict it stops in a temporary worktree; fix it there, `git am --continue`, then
   `tools/refresh.sh --in WORKTREE`.

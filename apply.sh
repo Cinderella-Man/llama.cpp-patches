@@ -41,7 +41,7 @@ while read -r line; do
 done < "$here/series"
 
 meta() { # meta NAME FIELD
-  ( summary= backend= status= depends= switches=
+  ( summary= backend= status= depends= switches= formerly=
     # shellcheck disable=SC1090
     . "$here/patches/$1/META"
     eval "printf '%s' \"\$$2\"" )
@@ -99,25 +99,39 @@ rollback() {
   git reset -q --hard "$start"
 }
 
-# A patch counts as applied when the subjects of all its commits are in the recent history.
+# What the branch already has: the subject and the patch id (a hash of the changes) of each recent commit. A patch is
+# applied when the ids of all its commits are there; when only the subjects are, another version of it is there (an
+# older one, or the same one with neighbouring lines changed upstream).
 recent=$(git log -n 2000 --format=%s)
+recent_ids=$(git log -n 200 -p --format='commit %H' | git patch-id --stable | cut -d' ' -f1)
 subject() { # the subject of a format-patch file, unwrapped
   awk '/^Subject: /{s=substr($0,10); f=1; next} f && /^[ \t]/{s=s $0; next} f{print s; exit}' "$1" |
     sed -e 's/^\[PATCH[^]]*\] //' -e 's/[[:space:]][[:space:]]*/ /g'
 }
-applied() {
-  local f
+state() { # applied | other | absent
+  local f ids=1 subjects=1
   for f in "$here/patches/$1"/*.patch; do
-    grep -qxF -- "$(subject "$f")" <<<"$recent" || return 1
+    grep -qxF -- "$(git patch-id --stable < "$f" | cut -d' ' -f1)" <<<"$recent_ids" || ids=0
+    grep -qxF -- "$(subject "$f")" <<<"$recent" || subjects=0
   done
+  if [ $ids = 1 ]; then echo applied; return; fi
+  if [ $subjects = 1 ]; then echo other; return; fi
+  # an older version under an earlier title (META: formerly="title|title")
+  local t old
+  old=$(meta "$1" formerly)
+  while IFS= read -r t; do
+    [ -n "$t" ] && grep -qxF -- "$t" <<<"$recent" && { echo other; return; }
+  done <<<"${old//|/$'\n'}"
+  echo absent
 }
 
 done_list=()
+other_list=()
 for p in "${order[@]}"; do
-  if applied "$p"; then
-    echo "= $p: already applied, skipped"
-    continue
-  fi
+  case $(state "$p") in
+    applied) echo "= $p: already applied, skipped"; continue ;;
+    other)   echo "= $p: another version is already on this branch, skipped"; other_list+=("$p"); continue ;;
+  esac
   echo "+ $p"
   if ! out=$(git am -q -3 --no-gpg-sign "$here/patches/$p"/*.patch 2>&1); then
     echo >&2
@@ -135,8 +149,19 @@ for p in "${order[@]}"; do
 done
 
 echo
+if [ ${#other_list[@]} -gt 0 ]; then
+  echo "Another version of ${other_list[*]} is on this branch (an older one, or neighbouring lines changed upstream)."
+  echo "To get this version,"
+  echo "apply on a fresh branch from an updated master:"
+  echo "  git -C $top switch master && git -C $top pull && $0 -C $top --branch patched ${want[*]}"
+  echo
+fi
 if [ ${#done_list[@]} -eq 0 ]; then
-  echo "Nothing to do: every chosen patch is already applied."
+  if [ ${#other_list[@]} -eq 0 ]; then
+    echo "Nothing to do: every chosen patch is already applied."
+  else
+    echo "Nothing applied."
+  fi
   exit 0
 fi
 echo "Applied ${#done_list[@]} patch(es) on $(git rev-parse --short "$start") as $(git rev-list --count "$start"..HEAD) commit(s)."
