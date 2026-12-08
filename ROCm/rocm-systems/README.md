@@ -34,7 +34,8 @@ Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-5
 not yet built or run.
 
 - `graph-replay-batch-chunk-deadlock` is dropped: 10.2 clamps the chunk to the ring itself
-  (`std::min<size_t>(DEBUG_HIP_GRAPH_BATCH_SIZE, sw_queue_size)`).
+  (`std::min<size_t>(DEBUG_HIP_GRAPH_BATCH_SIZE, sw_queue_size)`). Its driver stays as a check that applies nothing,
+  so a build script that runs the 10.1 series in order works unchanged.
 - `va-reuse-defer`: 10.2 split the release into a locked helper and added `fmm_retire_stale_userptrs()`. The
   deferral moved into the helper; SVM-backed paged host memory (new in 10.2, no BO) and user-pointer
   registrations are released at once, as upstream does. The 10.1 version deferred user pointers too.
