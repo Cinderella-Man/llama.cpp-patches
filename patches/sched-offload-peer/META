@@ -2,5 +2,5 @@ summary="Layer split: the fast card does the prompt work for a slower second car
 backend="any"
 status="experimental"
 depends="llama-outputs-cap"
-switches="GGML_SCHED_OFFLOAD_PEER=1"
+switches="GGML_SCHED_OFFLOAD_PEER=1 GGML_SCHED_OFFLOAD_PEER_MIN_BATCH=<tokens> GGML_SCHED_PEER_DEBUG=1"
 formerly="ggml-backend: GGML_SCHED_OFFLOAD_PEER: offload large batches from a lower-priority GPU too (experiment)"

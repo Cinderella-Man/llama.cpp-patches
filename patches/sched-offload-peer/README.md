@@ -45,10 +45,10 @@ After a 30,720-token conversation, a 2,048-token prompt (q8_0 context cache, fla
 |---|---|---|
 | RTX 3080 alone, 50 layers, 512-token batches (after 32,512 tokens) | 319 | 4.4 |
 | both cards | 106 | 17.7 |
-| **both cards, with the patch** | **654** | 18.8 |
+| **both cards, with the patch** | **661** | **20.1** |
 
 Quality: perplexity in 2,048-token chunks (79 chunks) 4.2714 with the patch, 4.2713 without (± 0.032), and the patch
-computes it more than twice as fast.
+computes it more than twice as fast. With a q8_0 context cache: 4.3779 with, 4.3771 without (20 chunks, ± 0.067).
 
 ## Use it
 
@@ -75,10 +75,12 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
   `LLAMA_N_OUTPUTS_MAX=64` (llama-outputs-cap): `llama-bench` otherwise sets aside 4 GB for results on the slower card,
   which `llama-server` doesn't.
 
-Measured with llama-server (a 3,301-token prompt, one chat): the first line read it at 704-719 tokens per second and
-answered at 21.4-22.1; the second at 930-953 and 21.7-22.1. The RTX 3080 alone with the second line's settings (46
-layers): 625-719 and 6.3-6.5. A prompt a little longer than a batch reads slower (4,401 tokens: 684 and 807), because
-its last, partial batch pays the whole copy.
+Measured with llama-server, one chat, a 3,366-token prompt: the first line read it at 672 tokens per second (stock
+llama.cpp: 205) and answered at 23.7; the second at 873. Short messages (80 tokens) and generation run as fast as
+stock llama.cpp (86-100 and 24.1-24.2 tokens per second): batches under 256 tokens stay on the slower card, where they
+are quicker than copying its weights over (`GGML_SCHED_OFFLOAD_PEER_MIN_BATCH` changes that limit). The RTX 3080
+alone with the second line's settings (46 layers): 625-719 and 6.3-6.5. A prompt a little longer than a batch reads
+slower per token, because its last, partial batch pays the whole copy.
 
 Checked as a reader would (fresh clones of llama.cpp master `aa16847d7` and this repository, `apply.sh`, CUDA + Vulkan
 build), with the previous version of the patch: llama-bench 725 / 24.7, and the first line above worked as written.
@@ -98,7 +100,8 @@ build), with the previous version of the patch: llama-bench 725 / 24.7, and the 
 
 `ggml-backend.cpp`: the scheduler's op offload also takes weights on a lower-priority card, for graphs whose matmuls
 are large enough to offload (prompt batches). The output layer stays put, each copied input is kept once, and a write
-into the slower card's own cache doesn't pull the next ops back to it. `src/llama-context.cpp`: llama.cpp doesn't pin a
+into the slower card's own cache doesn't pull the next ops back to it (in those graphs only). Batches under 256 tokens
+are not offloaded. `src/llama-context.cpp`: llama.cpp doesn't pin a
 layer's norms to the slower card for batches of 32+ tokens. `src/llama-graph.cpp`: a recurrent layer's convolution
 state is gathered on the fast card before it is written into the slower card's cache (otherwise llama.cpp copies the
 whole 84 MB input it is cut from, per layer). The copy of the slower card's weights goes through two pinned host

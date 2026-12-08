@@ -25,8 +25,8 @@ RTX 3080 12 GB in a PCIe 3.0 x4 chipset slot + Radeon RX 470 4 GB, Qwen3.8-27B U
 | **through VRAMShare, overlapped with compute** | 882-888 | 24.3 |
 
 With 3,072-token batches (`LLAMA_N_OUTPUTS_MAX=64 -b 3072 -ub 3072`, a 3,072-token prompt): 1,005 through RAM, 1,018
-through VRAMShare overlapped. In llama-server (the line below, a 3,301-token prompt): 704-719 through RAM, 719-729
-through VRAMShare overlapped.
+through VRAMShare overlapped. In llama-server (the line below, a 3,366-token chat prompt): 669 through RAM, 674
+through VRAMShare overlapped; answers at 23.5-24.0 either way.
 
 On this machine the gain is small (+1 to +3 %). The fast card's PCIe 3.0 x4 slot caps both routes near 2.9 GB/s. The
 overlap can hide only the first two layers' copies behind the fast card's own layers: each later layer's copy
