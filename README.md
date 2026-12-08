@@ -10,6 +10,7 @@ for you, how it was measured, and how to apply it.
 | Project | What you get | Folder |
 |---|---|---|
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | Up to 25 % faster generation for i-quant models on Vulkan, faster prompts when one model is split across two or more cards, a slower second card that speeds up generation without slowing prompts | [ggml-org/llama.cpp](ggml-org/llama.cpp) [![check](https://github.com/Cinderella-Man/patches/actions/workflows/llama.cpp.yml/badge.svg)](https://github.com/Cinderella-Man/patches/actions/workflows/llama.cpp.yml) |
+| ROCm ([runtime](https://github.com/ROCm/rocm-systems), [rocBLAS](https://github.com/ROCm/rocm-libraries)), [PyTorch](https://github.com/ROCm/pytorch), [Triton](https://github.com/triton-lang/triton), [vLLM](https://github.com/vllm-project/vllm) | ROCm, PyTorch and vLLM on Radeon RX 470/480/570/580/590 (gfx803), which AMD's own builds no longer support. Experimental: from the community's gfx803 work, reviewed and rebuilt; each folder has a `next/` set for the newest releases | [ROCm/rocm-systems](ROCm/rocm-systems), [ROCm/rocm-libraries](ROCm/rocm-libraries), [ROCm/pytorch](ROCm/pytorch), [triton-lang/triton](triton-lang/triton), [vllm-project/vllm](vllm-project/vllm) |
 
 A check per project runs against that project's newest code; its badge is green when every patch still applies (and,
 where the folder says so, builds and passes the project's own tests).
@@ -19,5 +20,6 @@ Cloned this when it was `llama.cpp-patches`? `git pull` still works, and the old
 
 ## License
 
-Each folder's patches are under the license of the project they change (llama.cpp: MIT). The repository's own scripts
+Each folder's patches are under the license of the project they change (llama.cpp: MIT; ROCm's rocm-systems and
+rocm-libraries: their projects' licenses, mostly MIT; PyTorch: BSD-3-Clause; Triton: MIT; vLLM: Apache-2.0). The repository's own scripts
 and pages are MIT ([LICENSE](LICENSE)).
