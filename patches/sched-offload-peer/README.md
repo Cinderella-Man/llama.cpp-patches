@@ -27,8 +27,8 @@ RTX 3080 12 GB (PCIe 3.0 x4 chipset slot) + Radeon RX 470 4 GB, Ryzen 9 3900X, 8
 | | prompt, 2,048-token batches | prompt, 512-token batches | generation |
 |---|---|---|---|
 | RTX 3080 alone, 55 layers (the rest on the CPU), set up for generation | out of memory at this batch size | 433 | 10.9 |
-| RTX 3080 alone, 44 layers, set up for prompts | 625 | | 6.6 |
-| RTX 3080 alone, 52 layers, `LLAMA_N_OUTPUTS_MAX=64` (as llama-server can run it) | 789 | | 9.4 |
+| RTX 3080 alone, 44 layers, set up for prompts (llama.cpp `5c28615b8`) | 625 | | 6.6 |
+| RTX 3080 alone, 52 layers, set up for prompts (as llama-server runs it; llama-bench too from llama.cpp `866dc60a3`) | 789-794 | | 9.4 |
 | both cards | 197 | 203 | 24.6 |
 | **both cards, `GGML_SCHED_OFFLOAD_PEER=1`** | **859** | 361 | **24.3-24.7** |
 

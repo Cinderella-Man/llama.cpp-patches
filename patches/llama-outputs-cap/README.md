@@ -2,11 +2,11 @@
 
 **What you get:** `llama-bench` numbers that match what fits in `llama-server`. For every prompt batch, `llama-bench`
 (and `llama-completion`) set aside room for one row of results (logits) per token, on the card that holds the model's
-output layer. With today's large vocabularies that is gigabytes: 2 GB at 2,048-token batches for Qwen3.8 (248K
-tokens). `llama-server` and `llama-cli` already set aside one row per chat, so they fit more layers or bigger batches
-than `llama-bench` says. With `LLAMA_N_OUTPUTS_MAX=64` the other tools set aside 64 rows too. RTX 3080 alone, with the
-rest of Qwen3.8-27B in system RAM, in `llama-bench`: prompts 625 → 882 tokens per second, generation 6.6 → 7.9, which
-is what `llama-server` can run anyway.
+output layer. With today's large vocabularies that is gigabytes: 4 GB at 4,096-token batches for Qwen3.8 (248K
+tokens). `llama-server` and `llama-cli` already set aside one row per chat. With `LLAMA_N_OUTPUTS_MAX=64` the other
+tools set aside 64 rows too. It matters most when a small second card holds the output layer: with
+[sched-offload-peer](../sched-offload-peer), RTX 3080 + Radeon RX 470, `llama-bench` at 4,096-token batches stops with
+`radv/amdgpu: Failed to allocate a buffer` without the cap and reads prompts at 1,093 tokens per second with it.
 
 **For:** measuring a model that doesn't fit your card (the rest in system RAM, or on a second card) with big prompt
 batches (`-ub 2048` or more), or running it with `llama-completion`. You don't need it for `llama-server` or
@@ -17,7 +17,10 @@ stops with a message. Any backend.
 
 ## Measured
 
-Qwen3.8-27B UD-IQ4_XS (13.4 GiB), Ryzen 9 3900X with 8 GB of DDR4, `llama-bench`, 4,096-token prompts, tokens/s:
+Qwen3.8-27B UD-IQ4_XS (13.4 GiB), Ryzen 9 3900X with 8 GB of DDR4, `llama-bench`, 4,096-token prompts, tokens/s, on
+llama.cpp `5c28615b8`. (From `866dc60a3`, 2026-12-07, llama.cpp's allocator reuses that memory when the output layer is
+on the big card: stock `llama-bench` then fits 52 layers at `-ub 2048` (794) and 48 at `-ub 4096` (881) without the cap.
+The RX 470 case below still needs it on llama.cpp `aa16847d7`.)
 
 | RTX 3080 12 GB alone, the rest on the CPU | layers on the card | prompt | generation |
 |---|---|---|---|
