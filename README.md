@@ -14,6 +14,9 @@ for you, how it was measured, and how to apply it.
 A check per project runs against that project's newest code; its badge is green when every patch still applies (and,
 where the folder says so, builds and passes the project's own tests).
 
+Cloned this when it was `llama.cpp-patches`? `git pull` still works, and the old `./apply.sh` forwards to
+`ggml-org/llama.cpp/apply.sh`.
+
 ## License
 
 Each folder's patches are under the license of the project they change (llama.cpp: MIT). The repository's own scripts
