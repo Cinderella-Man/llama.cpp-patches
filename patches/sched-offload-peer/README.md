@@ -68,8 +68,9 @@ GGML_SCHED_OFFLOAD_PEER=1 build/bin/llama-server -m model.gguf -ngl 99 \
 - `-ts` splits the layers. Give the slower card what doesn't fit the fast one, and leave the fast card about 1 GB free
   for its working memory. A shorter context leaves room for more layers on the fast card, which speeds up both:
   `-c 16384 -ts 54,11` read a 3,352-token prompt at 739 and answered at 25.0, `-c 12288 -ts 55,10` at 778 and 26.0
-  (one layer more stopped at the first long prompt). Keep `-ngl 99` and `-ts`: without them llama.cpp's automatic fit keeps a margin on each
-  card and puts part of the model on the CPU (answers at 10 tokens/s instead of 24 here).
+  (one layer more stopped at the first long prompt).
+- Keep `-ngl 99` and `-ts`: without them llama.cpp's automatic fit keeps a margin on each card and puts part of the
+  model on the CPU (answers at 10 tokens/s instead of 24 here).
 - `-np 1`: one chat at a time. llama-server's default of several needs more working memory than the 12 GB card had
   left (`cudaMalloc failed: out of memory` at start).
 - `-b 2048 -ub 2048`: the weights are copied once per batch, so bigger batches pay most. At 512-token batches prompts
