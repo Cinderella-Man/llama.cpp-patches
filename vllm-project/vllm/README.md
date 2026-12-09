@@ -24,7 +24,7 @@ It carries vLLM 0.35's guard back to 0.29 (import it only for a loaded MiniMax-M
 
 [next/](next) holds the patch ported to vLLM `v0.35.0` (`4cc0dd4`), with its own [BASE](next/BASE): four
 conflicts, resolved as its header says. vLLM 0.35 requires torch 2.14.0, which pairs with the PyTorch and Triton
-`next/` sets. Built (in `gfx803-next/rocm10.2-ours`), not yet run on an RX 470.
+`next/` sets. Built (in `gfx803-next/rocm10.2-ours`) and run on an RX 470 4 GB (2026-12-09: Qwen3-0.6B fp16, eager, 67 tokens/s decode, 736 tokens/s for a 768-token prompt; a 4 GB card needs a smaller batch budget, see below).
 
 `next/patches/0002-...` is not about gfx803: vLLM 0.35 refuses pipeline parallelism with
 `distributed_executor_backend="external_launcher"` (torchrun), which is how one model runs across two different
@@ -33,6 +33,15 @@ last stage hands each step's output to every rank (when the step resolves, so as
 rank plans the same KV block count. Tested on two RTX 3090s (Qwen3-0.6B: eager, CUDA graphs, a 20/8 layer split,
 prefix caching, logprobs: every rank's tokens equal the single-GPU run), as fast as vLLM's own pipeline parallel
 (392 tokens/s decode with CUDA graphs). It applies to plain vLLM v0.35.0 too, including an installed one: `patch -p1 -d <site-packages> < 0002-...patch`.
+
+`next/patches/0003-...` is not about gfx803 either: vLLM 0.35's kernel warm-up runs the Qwen3-VL vision warm-up for
+every model, which imports the Qwen3-VL model code and with it torchvision, so an install without torchvision (this
+image) failed in the warm-up of any model. It returns early unless a Qwen3-VL model is loaded (vLLM main still has
+the unguarded import).
+
+On a 4 GB card the default batch budget leaves no room for the attention kernel's spill memory: a 768-token prompt
+failed with `hipErrorLaunchOutOfResources` (`_fwd_kernel`, 4 KB of private memory per thread, "Available Free mem :
+0 MB"). `max_num_batched_tokens=1024` with 128 KV blocks (2,048 tokens) left it room: 3.6 of the 4 GB in use.
 
 ## Apply
 
