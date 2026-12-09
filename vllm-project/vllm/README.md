@@ -39,6 +39,13 @@ every model, which imports the Qwen3-VL model code and with it torchvision, so a
 image) failed in the warm-up of any model. It returns early unless a Qwen3-VL model is loaded (vLLM main still has
 the unguarded import).
 
+`next/patches/0004-...` makes a gfx803 rank gather the way a CUDA rank does. On ROCm vLLM's `all_gather` goes
+through torch's process group (a second NCCL communicator; faster on MI300), on CUDA through vLLM's PyNccl. With
+one engine per rank (`external_launcher`) and an NVIDIA rank beside the RX 470 in one tensor-parallel group, the two
+gathered in different communicators: the ROCm rank waited 600 s for one the CUDA rank never opened. gfx803 has no
+AITER and its decode does not hinge on this call, so it gathers through PyNccl. With it, Qwen3-0.6B ran tensor
+parallel across an RTX 3080 and an RX 470 (2026-12-09), every rank giving the RTX 3080's own token ids.
+
 On a 4 GB card the default batch budget leaves no room for the attention kernel's spill memory: a 768-token prompt
 failed with `hipErrorLaunchOutOfResources` (`_fwd_kernel`, 4 KB of private memory per thread, "Available Free mem :
 0 MB"). `max_num_batched_tokens=1024` with 128 KV blocks (2,048 tokens) left it room: 3.6 of the 4 GB in use.

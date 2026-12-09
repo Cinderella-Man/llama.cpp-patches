@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:51:44 +0100
+Subject: [PATCH] vllm: on gfx803, all_gather through PyNccl as on CUDA
+
+On ROCm the CUDA communicator gathers through torch's process group
+(all_gather_into_tensor on the device group, a second NCCL communicator),
+a speed choice for MI300; on CUDA it gathers through PyNccl. In a
+tensor-parallel group of an NVIDIA rank and a gfx803 rank (one engine per
+rank under external_launcher, both through an NCCL-API bridge) the two then
+gather in different communicators: on an RTX 3080 + RX 470 the ROCm rank
+waited 600 s for a communicator the CUDA rank never opened, in the profile
+run's logits gather (2026-12-09). gfx803 has no AITER and its decode does
+not hinge on this call, so it gathers through PyNccl like a CUDA rank.
+---
+ .../device_communicators/cuda_communicator.py        | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 1d938970b2..188b4cb11f 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -27,6 +27,13 @@ from .base_device_communicator import DeviceCommunicatorBase
+ 
+ logger = init_logger(__name__)
+ 
++
++def _on_gfx803() -> bool:
++    from vllm.platforms.rocm import on_gfx803
++
++    return on_gfx803()
++
++
+ # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
+ # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
+ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+@@ -513,7 +520,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         # which adds a per-call output allocation and (for dim != 0) an extra
+         # copy on every step. This is on the hot path for TP forward passes, so
+         # keep ROCm on the base-class collective to avoid a decode regression.
+-        if current_platform.is_rocm():
++        # Not on gfx803 (no AITER there, and its decode does not hinge on this
++        # call): it gathers through PyNccl as a CUDA rank does, so a gfx803 rank and
++        # an NVIDIA rank in one tensor-parallel group meet in the same communicator.
++        if current_platform.is_rocm() and not _on_gfx803():
+             out = self._maybe_aiter_all_gather(input_, dim)
+             if out is not None:
+                 return out
+-- 
+2.53.0
+
