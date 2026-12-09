@@ -1,0 +1,56 @@
+name: Daily check of the gfx803 patches
+
+# Every day: does every patch for Radeon RX 470-590 (gfx803) still apply? The pinned sets at their BASE commits
+# (they must), the next/ sets at the newest heads of their upstream release branches (drift shows here first), and the
+# vLLM patches on their tags. Applying only: building needs a ROCm machine (the folders' pages say how).
+
+on:
+  schedule:
+    - cron: '27 5 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['ROCm/**', 'triton-lang/**', 'vllm-project/**', 'tools/check-gfx803-apply.py', '.github/workflows/gfx803.yml']
+  pull_request:
+    paths: ['ROCm/**', 'triton-lang/**', 'vllm-project/**', 'tools/check-gfx803-apply.py', '.github/workflows/gfx803.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}   # check-gfx803-apply.py fetches the touched files through GitHub's API
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: The pinned sets at their BASE commits
+        run: |
+          python3 -I tools/check-gfx803-apply.py . "$RUNNER_TEMP/current"
+          python3 -I tools/check-gfx803-apply.py --set next . "$RUNNER_TEMP/next"
+
+      - name: The next/ sets at the newest heads of their release branches
+        env:
+          REF_ROCM_SYSTEMS: release/therock-10.2
+          REF_ROCM_LIBRARIES: release/therock-10.2
+          REF_PYTORCH: release/2.14
+          REF_TRITON: release/3.9.x
+        run: python3 -I tools/check-gfx803-apply.py --set next . "$RUNNER_TEMP/heads"
+
+      - name: The vLLM patches on their tags
+        run: |
+          export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost
+          for d in vllm-project/vllm vllm-project/vllm/next; do
+            read -r sha tag < $d/BASE
+            rm -rf "$RUNNER_TEMP/vllm" && git init -q "$RUNNER_TEMP/vllm"
+            git -C "$RUNNER_TEMP/vllm" fetch -q --depth 1 https://github.com/vllm-project/vllm.git "refs/tags/$tag:refs/tags/$tag"
+            git -C "$RUNNER_TEMP/vllm" checkout -q "$tag"
+            [ "$(git -C "$RUNNER_TEMP/vllm" rev-parse HEAD)" = "$sha" ] || { echo "$tag is not $sha"; exit 1; }
+            git -C "$RUNNER_TEMP/vllm" am -q --3way "$PWD"/$d/patches/*.patch
+            echo "$d: $(ls $d/patches/*.patch | wc -l) patches apply on $tag"
+          done
