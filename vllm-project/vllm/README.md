@@ -24,11 +24,11 @@ conflicts, resolved as its header says. vLLM 0.35 requires torch 2.14.0, which p
 
 `next/patches/0002-...` is not about gfx803: vLLM 0.35 refuses pipeline parallelism with
 `distributed_executor_backend="external_launcher"` (torchrun), which is how one model runs across two different
-GPUs from two Python environments (a CUDA build and a ROCm build). It restores what vLLM 0.29's runner did: one
-batch at a time and the last stage's output broadcast to every rank. Tested on two RTX 3090s (Qwen3-0.6B: eager,
-CUDA graphs, a 20/8 layer split with the KV block count reconciled across the ranks: every rank's tokens equal the
-single-GPU run, or NCCL's with graphs). It applies to
-plain vLLM v0.35.0 too, including an installed one: `patch -p1 -d <site-packages> < 0002-...patch`.
+GPUs from two Python environments (a CUDA build and a ROCm build). It brings back what vLLM 0.29's runner had: the
+last stage hands each step's output to every rank (when the step resolves, so async scheduling stays on), and every
+rank plans the same KV block count. Tested on two RTX 3090s (Qwen3-0.6B: eager, CUDA graphs, a 20/8 layer split,
+prefix caching, logprobs: every rank's tokens equal the single-GPU run), as fast as vLLM's own pipeline parallel
+(392 tokens/s decode with CUDA graphs). It applies to plain vLLM v0.35.0 too, including an installed one: `patch -p1 -d <site-packages> < 0002-...patch`.
 
 ## Apply
 
