@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 01:37:26 +0100
+Subject: [PATCH] [V1] Pipeline parallelism with the external_launcher backend
+ on the GPU model runner
+
+With `distributed_executor_backend="external_launcher"` (torchrun) every rank runs
+its own engine, so every engine's scheduler needs each step's output at once. The
+old GPU model runner broadcast the last stage's output for this
+(`broadcast_pp_output`); the current runner overlaps micro-batches and returns no
+sampled tokens on non-last ranks, so the combination was refused ("The GPU model
+runner does not support: pipeline parallelism with external_launcher").
+
+This restores it the way the old runner did:
+- config: allowed; async scheduling off and one batch at a time
+  (`max_concurrent_batches` 1) for PP with external_launcher;
+- PPHandler: one step in flight (as `VLLM_XPU_PP_MICROBATCH=0` does on XPU);
+- sample_tokens: the last rank materializes its ModelRunnerOutput and broadcasts
+  it on the PP group's CPU side; other ranks return it with their own KV / EC
+  connector results, request ids mapped by batch position (each engine adds its
+  own random suffix to request ids);
+- the worker no longer asserts that a non-last external_launcher stage never
+  sends intermediate tensors;
+- KV planning describes only the local stage when the engine holds one worker.
+
+Not covered: speculative decoding with PP under external_launcher. Every rank must
+plan the same number of KV blocks (the stages share block tables): with an uneven
+layer split (VLLM_PP_LAYER_PARTITION) set num_gpu_blocks_override.
+
+Tested on two RTX 3090s, Qwen3-0.6B fp16, greedy: PP 2 eager, with CUDA graphs and
+with a 20/8 layer split; every rank's tokens equal the single-GPU run (eager) or
+the same run with NCCL (graphs).
+---
+ vllm/config/vllm.py                | 20 ++++++++++++++------
+ vllm/v1/core/kv_cache_planning.py  |  3 ++-
+ vllm/v1/worker/gpu/model_runner.py | 24 ++++++++++++++++++++++++
+ vllm/v1/worker/gpu/pp_utils.py     |  9 +++++++++
+ vllm/v1/worker/gpu_worker.py       |  5 +----
+ 5 files changed, 50 insertions(+), 11 deletions(-)
+
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index a976f84..bc5e1a4 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -656,6 +656,9 @@ class VllmConfig:
+         # PP requires PP-size concurrent batches to fill the pipeline.
+         # Async scheduling requires 2 concurrent batches to overlap.
+         pp_size = self.parallel_config.pipeline_parallel_size
++        if pp_size > 1 and self.parallel_config.distributed_executor_backend == "external_launcher":
++            # Each torchrun rank runs its own engine: one batch at a time keeps them in step.
++            return 1
+         if self.scheduler_config.async_scheduling:
+             return pp_size + self.scheduler_config.async_scheduling_depth - 1
+         return pp_size
+@@ -1813,6 +1816,15 @@ class VllmConfig:
+         elif self.scheduler_config.async_scheduling is None:
+             # Enable async scheduling unless there is an incompatible option.
+             if (
++                self.parallel_config.pipeline_parallel_size > 1
++                and executor_backend == "external_launcher"
++            ):
++                logger.warning_once(
++                    "Async scheduling is disabled for pipeline parallelism with "
++                    "the external_launcher backend (each rank runs its own engine)."
++                )
++                self.scheduler_config.async_scheduling = False
++            elif (
+                 self.model_config is not None
+                 and self.model_config.runner_type == "pooling"
+             ):
+@@ -3359,12 +3371,8 @@ class VllmConfig:
+         """Collect features the GPU model runner does not support."""
+         unsupported: list[str] = []
+ 
+-        # The runner does not broadcast PP outputs to keep torchrun ranks in sync.
+-        if (
+-            self.parallel_config.distributed_executor_backend == "external_launcher"
+-            and self.parallel_config.pipeline_parallel_size > 1
+-        ):
+-            unsupported.append("pipeline parallelism with external_launcher")
++        # PP with external_launcher: the last rank broadcasts each step's output so
++        # every torchrun rank's scheduler stays in sync (one batch at a time).
+ 
+         if self.parallel_config.use_ubatching:
+             unsupported.extend(self._get_dbo_unsupported_features())
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index 429e1d2..3f30c05 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -1324,7 +1324,8 @@ def get_pipeline_stages(
+     """The KV cache of every pipeline stage, described by the first worker of
+     each stage (workers are ordered by PP rank, then by PCP and TP rank)."""
+     pipeline_parallel_size = vllm_config.parallel_config.pipeline_parallel_size
+-    workers_per_stage = len(kv_cache_configs) // pipeline_parallel_size
++    # external_launcher: each engine holds only its own stage's worker (described alone)
++    workers_per_stage = max(1, len(kv_cache_configs) // pipeline_parallel_size)
+     builder = get_kv_cache_config_builder(vllm_config)
+     return tuple(
+         KVCacheStage(
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8b3678c..21e8920 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2315,6 +2315,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+             # Post-step KV connector related operations.
+             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
++            if self.pp_handler.sync_outputs:
++                # external_launcher: this rank's engine needs the step's output too.
++                pp = get_pp_group()
++                output = pp.broadcast_object(None, src=pp.world_size - 1)
++                # Request ids differ per engine (a random suffix); the batch order is
++                # the same on every rank, so map them by position.
++                local_ids = list(input_batch.req_ids)
++                assert len(output.req_ids) == len(local_ids)
++                remap = dict(zip(output.req_ids, local_ids))
++                output.req_ids = local_ids
++                for name in ("prompt_logprobs_dict", "prompt_token_id_logprobs_dict",
++                             "num_nans_in_logits", "aux_output_connector_output"):
++                    d = getattr(output, name)
++                    if d:
++                        setattr(output, name, {remap.get(k, k): v for k, v in d.items()})
++                output.kv_connector_output = kv_connector_output
++                output.ec_connector_output = ec_connector_output
++                return output
+             # The first PP rank holds the encoder cache, so pass its EC output on.
+             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+             return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+@@ -2477,6 +2495,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.kv_connector.finalize_step()
+         model_runner_output.ec_connector_output = ec_connector_output
+ 
++        if self.pp_handler is not None and self.pp_handler.sync_outputs:
++            # external_launcher: every rank's engine gets this step's output.
++            output = async_output.get_output()
++            pp = get_pp_group()
++            pp.broadcast_object(output, src=pp.world_size - 1)
++            return output
+         return async_output
+ 
+     def _get_num_drafted_and_verified(
+diff --git a/vllm/v1/worker/gpu/pp_utils.py b/vllm/v1/worker/gpu/pp_utils.py
+index 50d7372..e832048 100644
+--- a/vllm/v1/worker/gpu/pp_utils.py
++++ b/vllm/v1/worker/gpu/pp_utils.py
+@@ -83,6 +83,15 @@ class PPHandler:
+         ring_depth = get_pp_group().world_size
+         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
+             ring_depth = 1
++        from vllm.config import get_current_vllm_config
++
++        self.sync_outputs = (
++            get_current_vllm_config().parallel_config.distributed_executor_backend
++            == "external_launcher"
++        )
++        if self.sync_outputs:
++            # torchrun ranks run one batch at a time (no micro-batch overlap).
++            ring_depth = 1
+         self.queue: deque[PendingRecv | None] = (
+             deque() if self.is_last_rank else deque([None] * ring_depth)
+         )
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 90a2135..d2e5e1d 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1567,10 +1567,7 @@ class Worker(WorkerBase):
+ 
+         assert isinstance(output, IntermediateTensors)
+         parallel_config = self.vllm_config.parallel_config
+-        assert (
+-            parallel_config.distributed_executor_backend != "external_launcher"
+-            and not get_pp_group().is_last_rank
+-        )
++        assert not get_pp_group().is_last_rank
+ 
+         if self._pp_transport is not None:
+             self._pp_transport.send(output.tensors, get_pp_group())
+-- 
+2.53.0
+

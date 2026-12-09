@@ -20,7 +20,14 @@ vLLM 0.29.0 on Polaris cards (gfx803), fp16 only (gfx803 has no bf16): its own G
 
 [next/](next) holds the patch ported to vLLM `v0.35.0` (`4cc0dd4`), with its own [BASE](next/BASE): four
 conflicts, resolved as its header says. vLLM 0.35 requires torch 2.14.0, which pairs with the PyTorch and Triton
-`next/` sets. Not yet built or run.
+`next/` sets. Built (in `gfx803-next/rocm10.2-ours`), not yet run on an RX 470.
+
+`next/patches/0002-...` is not about gfx803: vLLM 0.35 refuses pipeline parallelism with
+`distributed_executor_backend="external_launcher"` (torchrun), which is how one model runs across two different
+GPUs from two Python environments (a CUDA build and a ROCm build). It restores what vLLM 0.29's runner did: one
+batch at a time and the last stage's output broadcast to every rank. Tested on two RTX 3090s (Qwen3-0.6B: eager,
+CUDA graphs, a 20/8 layer split: every rank's tokens equal the single-GPU run, or NCCL's with graphs). It applies to
+plain vLLM v0.35.0 too, including an installed one: `patch -p1 -d <site-packages> < 0002-...patch`.
 
 ## Apply
 
