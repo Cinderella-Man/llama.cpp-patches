@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 01:37:26 +0100
+Date: Wed, 9 Dec 2026 01:47:57 +0100
 Subject: [PATCH] [V1] Pipeline parallelism with the external_launcher backend
  on the GPU model runner
 
@@ -19,24 +19,28 @@ This restores it the way the old runner did:
   it on the PP group's CPU side; other ranks return it with their own KV / EC
   connector results, request ids mapped by batch position (each engine adds its
   own random suffix to request ids);
+- every rank plans the same number of KV blocks (the stages share block tables):
+  the minimum over the ranks, through num_gpu_blocks_override, unless the user
+  set one (an uneven layer split plans different counts per stage);
 - the worker no longer asserts that a non-last external_launcher stage never
   sends intermediate tensors;
 - KV planning describes only the local stage when the engine holds one worker.
 
-Not covered: speculative decoding with PP under external_launcher. Every rank must
-plan the same number of KV blocks (the stages share block tables): with an uneven
-layer split (VLLM_PP_LAYER_PARTITION) set num_gpu_blocks_override.
+Not covered: speculative decoding with PP under external_launcher.
 
-Tested on two RTX 3090s, Qwen3-0.6B fp16, greedy: PP 2 eager, with CUDA graphs and
-with a 20/8 layer split; every rank's tokens equal the single-GPU run (eager) or
-the same run with NCCL (graphs).
+Tested on two RTX 3090s, Qwen3-0.6B fp16, greedy: PP 2 eager, with CUDA graphs,
+with prefix caching, with vLLM's own KV block count, with a 20/8 layer split (the
+two stages planned 10562 and 26407 blocks; both now use 10562); TP 2 unchanged.
+Every rank's tokens equal the single-GPU run (eager) or the same run with NCCL
+(graphs).
 ---
  vllm/config/vllm.py                | 20 ++++++++++++++------
  vllm/v1/core/kv_cache_planning.py  |  3 ++-
+ vllm/v1/engine/core.py             | 21 +++++++++++++++++++++
  vllm/v1/worker/gpu/model_runner.py | 24 ++++++++++++++++++++++++
  vllm/v1/worker/gpu/pp_utils.py     |  9 +++++++++
  vllm/v1/worker/gpu_worker.py       |  5 +----
- 5 files changed, 50 insertions(+), 11 deletions(-)
+ 6 files changed, 71 insertions(+), 11 deletions(-)
 
 diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
 index a976f84..bc5e1a4 100644
@@ -97,6 +101,38 @@ index 429e1d2..3f30c05 100644
      builder = get_kv_cache_config_builder(vllm_config)
      return tuple(
          KVCacheStage(
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 01348c2..1315f48 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -353,6 +353,27 @@ class EngineCore:
+         kv_cache_configs = get_kv_cache_configs(
+             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+         )
++        parallel_config = vllm_config.parallel_config
++        if (
++            parallel_config.pipeline_parallel_size > 1
++            and parallel_config.distributed_executor_backend == "external_launcher"
++            and vllm_config.cache_config.num_gpu_blocks_override is None
++            and kv_cache_configs
++        ):
++            # Each torchrun rank plans for its own stage; the stages share block tables,
++            # so every rank takes the smallest count.
++            import torch
++            import torch.distributed as dist
++
++            from vllm.distributed.parallel_state import get_world_group
++
++            local = min(config.num_blocks for config in kv_cache_configs)
++            blocks = torch.tensor([local], dtype=torch.int64)
++            dist.all_reduce(blocks, group=get_world_group().cpu_group, op=dist.ReduceOp.MIN)
++            vllm_config.cache_config.num_gpu_blocks_override = int(blocks.item())
++            kv_cache_configs = get_kv_cache_configs(
++                vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
++            )
+         for kv_cache_config in kv_cache_configs:
+             kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+ 
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
 index 8b3678c..21e8920 100644
 --- a/vllm/v1/worker/gpu/model_runner.py

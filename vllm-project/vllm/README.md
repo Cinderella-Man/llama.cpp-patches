@@ -26,7 +26,8 @@ conflicts, resolved as its header says. vLLM 0.35 requires torch 2.14.0, which p
 `distributed_executor_backend="external_launcher"` (torchrun), which is how one model runs across two different
 GPUs from two Python environments (a CUDA build and a ROCm build). It restores what vLLM 0.29's runner did: one
 batch at a time and the last stage's output broadcast to every rank. Tested on two RTX 3090s (Qwen3-0.6B: eager,
-CUDA graphs, a 20/8 layer split: every rank's tokens equal the single-GPU run, or NCCL's with graphs). It applies to
+CUDA graphs, a 20/8 layer split with the KV block count reconciled across the ranks: every rank's tokens equal the
+single-GPU run, or NCCL's with graphs). It applies to
 plain vLLM v0.35.0 too, including an installed one: `patch -p1 -d <site-packages> < 0002-...patch`.
 
 ## Apply
