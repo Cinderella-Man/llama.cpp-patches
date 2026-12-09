@@ -2,11 +2,11 @@
 
 Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-590), which AMD's own builds reject.
 
-**Source:** the patches of [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803) at `8fdcf7b` (2026-10-06), author Schaka; under the license of the project they change. Each patch file keeps its author's header with the reason and the evidence.
+**Source:** the patches of [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803) at `8fdcf7b` (2026-10-06), author Schaka; under the license of the project they change. Each patch file keeps its author's header with the reason and the evidence. One is ours: `gfx8-coherent-vram-aperture` (`next/` only, 2026-12-09).
 
 **Tested on:** ROCm/rocm-systems `7da43026e4f2` (release/therock-10.1) ([BASE](BASE)).
 
-**Status:** applies at the pinned commit (checked 2026-12-08); built into both images of [tools/gfx803-build](../../tools/gfx803-build) and run on a Radeon RX 470 4 GB (2026-12-09): PyTorch, the copies these patches fix (864 copies from the card into pinned and registered memory, 0 wrong) and vLLM 0.35 run; Linux 7.0 still needs the three runtime settings given there ([results](../../tools/gfx803-build/README.md#tested)). Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+**Status:** applies at the pinned commit (checked 2026-12-08); built into both images of [tools/gfx803-build](../../tools/gfx803-build) and run on a Radeon RX 470 4 GB (2026-12-09): PyTorch, the copies these patches fix (864 copies from the card into pinned and registered memory, 0 wrong) and vLLM 0.35 run; with `gfx8-coherent-vram-aperture`, an NVIDIA card's writes into the RX 470's VRAM reach the RX 470's running kernels (VRAMShare's NCCL bridge, `vram2`); Linux 7.0 still needs the three runtime settings given there ([results](../../tools/gfx803-build/README.md#tested)). Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
 
 | Patch | What it fixes (from its header) |
 |---|---|

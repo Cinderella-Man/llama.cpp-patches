@@ -69,7 +69,8 @@ path. Every pin is in [`build.sh`](build.sh) and [`docker-bake.hcl`](docker-bake
 ## Tested
 
 On a Radeon RX 470 4 GB (Linux 7.0, Ubuntu 26.04, the three settings above), 2026-12-09, with both images built by
-`build.sh` (`current` from a fresh clone of this branch: 37 minutes with Docker's cache warm).
+`build.sh` (`current` from a fresh clone of this branch: 37 minutes with Docker's cache warm). `next` was built again
+with `gfx8-coherent-vram-aperture` (patches `ae5713e`) and rechecked: every row of its column holds on that image.
 
 | Check | `next`: ROCm 10.2, vLLM 0.35 | `current`: ROCm 10.1, vLLM 0.29 |
 |---|---|---|
@@ -81,6 +82,7 @@ On a Radeon RX 470 4 GB (Linux 7.0, Ubuntu 26.04, the three settings above), 202
 | The same pair: DDP training | runs, 117-126 ms a step | runs, 117-126 ms a step; parameters within 7.5e-9 of the RTX 3080's |
 | vLLM on the card alone | 0.35: Qwen3-0.6B fp16 at 67 tokens per second, 102 with graphs | **0.29 does not run**: it loads the model, passes its warm-up, then hangs at its first sampled token, on `torch.topk` |
 | vLLM beside an RTX 3080 | Qwen3-0.6B tensor and pipeline parallel; Yi-1.5-6B (too big for the RTX 3080) at 37-40 tokens per second, with the RTX 3080's own tokens | not run (the same hang) |
+| The RTX 3080 writing into the card's VRAM while the card's kernels read it (VRAMShare's NCCL bridge with `XCCL_TRANSPORT=vram2`; needs `gfx8-coherent-vram-aperture`) | works: the bridge's suite 1,106 checks, 0 wrong; PyTorch's 471 operations; DDP within 7.5e-9; Yi-1.5-6B split across both cards with the RTX 3080's own tokens. Without the patch the bridge's start-up check refuses this lane. vLLM on the card alone as fast as before the patch (66.0 against 66.2 tokens per second, three runs each) | not built with the patch |
 
 <a id="where-current-stops"></a>
 ### Where `current` stops
