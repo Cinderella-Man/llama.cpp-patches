@@ -6,7 +6,7 @@ PyTorch's ROCm build compiled for Polaris cards (gfx803): the right wave size, a
 
 **Tested on:** ROCm/pytorch `d70fd61bab71` (release/2.14) ([BASE](BASE)).
 
-**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+**Status:** applies at the pinned commit (checked 2026-12-08); built into both images of [tools/gfx803-build](../../tools/gfx803-build) and run on a Radeon RX 470 4 GB (2026-12-09): PyTorch's 471 distributed operations and DDP training across an RX 470 and an RTX 3080 are right; `torch.topk` faults in the 10.1 image, where its kernel is built at `-O0` ([why](../../tools/gfx803-build/README.md#where-current-stops)), and is right in the `next/` image ([results](../../tools/gfx803-build/README.md#tested)). Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
 
 | Patch | What it fixes (from its header) |
 |---|---|
@@ -20,7 +20,7 @@ PyTorch's ROCm build compiled for Polaris cards (gfx803): the right wave size, a
 ## Next: release/2.14 head
 
 [next/](next) holds both patches ported to ROCm/pytorch `54d3518b6fe3` (release/2.14 on 2026-12-08, the torch
-vLLM 0.35 requires), with its own [BASE](next/BASE); both merge unchanged and apply there. Not yet built or run.
+vLLM 0.35 requires), with its own [BASE](next/BASE); both merge unchanged and apply there. Built into the `next` image and run on the card ([results](../../tools/gfx803-build/README.md#tested)).
 
 ## Apply
 

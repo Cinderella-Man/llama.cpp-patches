@@ -6,7 +6,7 @@ vLLM 0.29.0 on Polaris cards (gfx803), fp16 only (gfx803 has no bf16): its own G
 
 **Tested on:** vllm-project/vllm `v0.29.0` (`98dff2a`) ([BASE](BASE)).
 
-**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+**Status:** applies at the pinned commit (checked 2026-12-08); built into both images of [tools/gfx803-build](../../tools/gfx803-build) and run on a Radeon RX 470 4 GB (2026-12-09): vLLM 0.35 (`next/`) runs, Qwen3-0.6B at 67 tokens per second; vLLM 0.29 (this set) loads a model and passes its warm-up, then hangs at its first sampled token on `torch.topk` in the 10.1 image ([why](../../tools/gfx803-build/README.md#where-current-stops)) ([results](../../tools/gfx803-build/README.md#tested)). Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
 
 | Patch | What it fixes (from its header) |
 |---|---|

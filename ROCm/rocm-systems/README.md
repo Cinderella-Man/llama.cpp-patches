@@ -6,7 +6,7 @@ Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-5
 
 **Tested on:** ROCm/rocm-systems `7da43026e4f2` (release/therock-10.1) ([BASE](BASE)).
 
-**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+**Status:** applies at the pinned commit (checked 2026-12-08); built into both images of [tools/gfx803-build](../../tools/gfx803-build) and run on a Radeon RX 470 4 GB (2026-12-09): PyTorch, the copies these patches fix (864 copies from the card into pinned and registered memory, 0 wrong) and vLLM 0.35 run; Linux 7.0 still needs the three runtime settings given there ([results](../../tools/gfx803-build/README.md#tested)). Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
 
 | Patch | What it fixes (from its header) |
 |---|---|
@@ -30,8 +30,8 @@ Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-5
 ## Next: ROCm 10.2
 
 [next/](next) holds the same set ported to rocm-systems `43fa692e568e` (release/therock-10.2), with its own
-[BASE](next/BASE) and [series](next/series); the drivers are unchanged. All 11 apply there (checked 2026-12-08);
-not yet built or run.
+[BASE](next/BASE) and [series](next/series); the drivers are unchanged. All 11 apply there (checked 2026-12-08).
+Built into the `next` image and run on the card ([results](../../tools/gfx803-build/README.md#tested)).
 
 - `graph-replay-batch-chunk-deadlock` is dropped: 10.2 clamps the chunk to the ring itself
   (`std::min<size_t>(DEBUG_HIP_GRAPH_BATCH_SIZE, sw_queue_size)`). Its driver stays as a check that applies nothing,

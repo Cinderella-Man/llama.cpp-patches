@@ -68,8 +68,29 @@ path. Every pin is in [`build.sh`](build.sh) and [`docker-bake.hcl`](docker-bake
 
 ## Tested
 
-On a Radeon RX 470 4 GB (Linux 7.0, Ubuntu 26.04), 2026-12-09: PyTorch's distributed operations (471 checks) and a
-training step; vLLM 0.35 with Qwen3-0.6B fp16 at 67 tokens per second (102 with graphs); and, beside an RTX 3080 with
-VRAMShare's NCCL bridge, Qwen3-0.6B tensor and pipeline parallel and Yi-1.5-6B (too big for the RTX 3080 alone) at 37
-to 40 tokens per second, with the RTX 3080's own tokens. Not tested: the RX 480, 570, 580 and 590 (the same gfx803
-chip family), training beyond small jobs, convolution models (the image has no MIOpen for gfx803).
+On a Radeon RX 470 4 GB (Linux 7.0, Ubuntu 26.04, the three settings above), 2026-12-09, with both images built by
+`build.sh` (`current` from a fresh clone of this branch: 37 minutes with Docker's cache warm).
+
+| Check | `next`: ROCm 10.2, vLLM 0.35 | `current`: ROCm 10.1, vLLM 0.29 |
+|---|---|---|
+| Matrix products and common operations against the CPU (fp32, fp16, every transpose, `addmm`, `bmm`, int8, softmax, layer norm, attention) | 173 checks, 0 wrong | 172 checks, 0 wrong (without `torch.topk`, below) |
+| Copies from the card into pinned and registered system memory | 864 copies, 0 wrong | 864 copies, 0 wrong |
+| vLLM's decode attention against PyTorch, by query heads per key-value head | right at 1, 2, 4, 5, 7, 8 and 16 | right at 2, 4, 8 and 16 |
+| `torch.topk` | right | **faults the card and never returns** |
+| Beside an RTX 3080 with VRAMShare's NCCL bridge: PyTorch's distributed operations | 471 checks, 0 wrong | 471 checks, 0 wrong |
+| The same pair: DDP training | runs, 117-126 ms a step | runs, 117-126 ms a step; parameters within 7.5e-9 of the RTX 3080's |
+| vLLM on the card alone | 0.35: Qwen3-0.6B fp16 at 67 tokens per second, 102 with graphs | **0.29 does not run**: it loads the model, passes its warm-up, then hangs at its first sampled token, on `torch.topk` |
+| vLLM beside an RTX 3080 | Qwen3-0.6B tensor and pipeline parallel; Yi-1.5-6B (too big for the RTX 3080) at 37-40 tokens per second, with the RTX 3080's own tokens | not run (the same hang) |
+
+<a id="where-current-stops"></a>
+### Where `current` stops
+
+ROCm 10.1's compiler does not finish PyTorch's top-k kernel (`TensorTopK.hip`) for gfx803 above `-O0`: at `-O1` it
+grew past 19.5 GB of memory in 17 minutes. So `current` builds that one kernel at `-O0`. It compiles, but on the card
+it faults (three memory faults at page 0) and the call never returns. Everything that calls `torch.topk` stops
+there: vLLM's sampling, top-k sampling, mixture-of-experts routing. ROCm 10.2's compiler builds the same kernel at
+`-O3` in five minutes, and it is right; that is why `next` exists. Not tried: changing the kernel so ROCm 10.1's
+compiler finishes it, or another top-k path for gfx803.
+
+Not tested on either line: the RX 480, 570, 580 and 590 (the same gfx803 chip family), training beyond small jobs,
+convolution models (the image has no MIOpen for gfx803).

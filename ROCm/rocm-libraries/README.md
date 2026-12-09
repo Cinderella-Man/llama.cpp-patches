@@ -6,7 +6,7 @@ Correct GEMMs from rocBLAS on Polaris cards (gfx803): AMD's rocBLAS has no gfx80
 
 **Tested on:** ROCm/rocm-libraries `39d8d60365d2` (release/therock-10.1) ([BASE](BASE)).
 
-**Status:** applies at the pinned commit (checked 2026-12-08); not yet built and run on an RX 470 by us. Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
+**Status:** applies at the pinned commit (checked 2026-12-08); built into both images of [tools/gfx803-build](../../tools/gfx803-build) and run on a Radeon RX 470 4 GB (2026-12-09): every matrix product checked against the CPU is right (fp32, fp16, every transpose, int8; 172-173 checks with the common operations) ([results](../../tools/gfx803-build/README.md#tested)). Experimental: the source repository's notes say the bugs these fix mostly show as silently wrong numbers, so a clean apply proves nothing about correctness.
 
 | Patch | What it fixes (from its header) |
 |---|---|
@@ -22,7 +22,7 @@ Nothing: as in the source repository.
 
 [next/](next) holds the same three patches ported to rocm-libraries `8faffed0f978` (release/therock-10.2), with
 its own [BASE](next/BASE); all merge unchanged and apply there (checked 2026-12-08); the `r9nano` logic folder
-still exists. Not yet built or run.
+still exists. Built into the `next` image and run on the card ([results](../../tools/gfx803-build/README.md#tested)).
 
 ## Apply
 
