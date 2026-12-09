@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:08:41 +0100
+Subject: [PATCH] Import the MiniMax-M3 warm-up only for a loaded MiniMax-M3
+ model on CUDA
+
+vLLM 0.29's kernel_warmup imports the MiniMax-M3 MSA warm-up for every model, and
+that module's model code imports torchvision at load time, so a ROCm build without
+torchvision (the gfx803 image) failed in the warm-up of any model: "No module named
+'torchvision'" (found on a Radeon RX 470, 2026-12-09). vLLM 0.35 and main import it
+only when the model is a MiniMax-M3 on CUDA (`current_platform.is_cuda() and
+"vllm.models.minimax_m3" in sys.modules`); this carries that guard back to 0.29.
+---
+ vllm/model_executor/warmup/kernel_warmup.py | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
+index f4dc088447..73c455d1cc 100644
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -109,9 +109,6 @@ def _warmup_kimi_k3_gemm_rs_ar() -> None:
+ 
+ 
+ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
+-    from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
+-        minimax_m3_msa_warmup,
+-    )
+ 
+     if not worker.use_v2_model_runner:
+         # The KV-block zeroing kernel is driven by the scheduler's
+@@ -184,7 +181,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
+ 
+     b12x_warmup(worker, cudagraph_capture_sizes)
+ 
+-    minimax_m3_msa_warmup(worker)
++    if current_platform.is_cuda() and "vllm.models.minimax_m3" in sys.modules:
++        from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
++            minimax_m3_msa_warmup,
++        )
++
++        minimax_m3_msa_warmup(worker)
+ 
+     enable_flashinfer_autotune = (
+         worker.vllm_config.kernel_config.enable_flashinfer_autotune
+-- 
+2.53.0
+

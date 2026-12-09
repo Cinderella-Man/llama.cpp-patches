@@ -16,6 +16,10 @@ vLLM 0.29.0 on Polaris cards (gfx803), fp16 only (gfx803 has no bf16): its own G
 
 - The worker's forced exit 5 s after its parent dies (`multiproc_executor.py`) runs only on gfx803; the source forced it on every platform, NVIDIA included.
 
+`patches/0002-...` is not about gfx803 either: vLLM 0.29's kernel warm-up imported the MiniMax-M3 model code for every
+model, which imports torchvision, so an install without torchvision (this image) failed in the warm-up of any model.
+It carries vLLM 0.35's guard back to 0.29 (import it only for a loaded MiniMax-M3 model on CUDA).
+
 ## Next: vLLM 0.35
 
 [next/](next) holds the patch ported to vLLM `v0.35.0` (`4cc0dd4`), with its own [BASE](next/BASE): four
