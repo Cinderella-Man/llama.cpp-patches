@@ -1,0 +1,52 @@
+gfx7/gfx8 (Polaris: RX 470-590): uncached VRAM in the uncached aperture.
+
+WHY
+---
+gfx7 and gfx8 have no memory type in their page tables. libhsakmt sets each
+process's cache policy once (fmm_set_memory_policy): the alternate SVM aperture
+uncached (MTYPE_UC), everything else cached (MTYPE_NC). Fine-grained host memory
+is placed in the alternate aperture, so it stays coherent. VRAM never is:
+hsakmt_fmm_allocate_device always takes the default aperture, whatever the
+CoarseGrain and Uncached flags say. So on gfx8 even hipDeviceMallocUncached
+memory is cached in L2 like any other, and a running kernel never sees what
+another device writes into it.
+
+Measured on a Radeon RX 470 4 GB with an RTX 3080 (Linux 7.0, ROCm 10.2,
+2026-12-09): the RTX 3080 writes into the RX 470's VRAM (its dma-buf, imported
+by CUDA) while an RX 470 kernel waits for a flag there. Plain, uncached
+(hipDeviceMallocUncached) and fine-grained hipMalloc: every round timed out.
+With HSA_DISABLE_CACHE=1, which makes the default policy uncached too: 3,000
+rounds of 4 KiB, 0 wrong. That setting slows every kernel of the process; this
+patch makes only the memory that asks for it uncached.
+
+WHAT
+---
+hsakmt_fmm_allocate_device: on a GPU below gfx9, a fine-grained or uncached
+allocation (not the AQL ring, which aql-ring-queue-full-workaround maps twice)
+takes the alternate aperture. Coarse-grained VRAM (hipMalloc, all of PyTorch's)
+is unchanged. Checked on the RX 470 with HSAKMT_DEBUG_LEVEL=7 (alternate
+aperture 0x200000-0x40017ffff): hipDeviceMallocUncached now lands at 0xa00000,
+hipMalloc stays in the default aperture. hipDeviceMallocFinegrained stays there
+too: on this card ROCr hands it to the thunk as coarse-grained, so ask for
+uncached memory.
+
+--- a/projects/rocr-runtime/libhsakmt/src/fmm.c
++++ b/projects/rocr-runtime/libhsakmt/src/fmm.c
+@@ -2867,6 +2867,17 @@
+ 		aperture = fmm_ctx->svm.dgpu_aperture;
+ 		if (mflags.ui32.AQLQueueMemory)
+ 			size = MemorySizeInBytes * 2;
++		/* gfx7/gfx8 have no memory type per page: the process's memory policy
++		 * maps the alternate aperture uncached and the rest cached
++		 * (fmm_set_memory_policy). Fine-grained or uncached VRAM has to stay
++		 * coherent with other agents, e.g. another device writing into it while
++		 * a kernel reads it, so it goes into the alternate aperture, as
++		 * fine-grained host memory already does. The AQL ring stays put.
++		 */
++		if ((!mflags.ui32.CoarseGrain || mflags.ui32.Uncached) &&
++		    !mflags.ui32.AQLQueueMemory &&
++		    hsakmt_get_gfxv_by_node_id(ctx, node_id) < 0x090000)
++			aperture = fmm_ctx->svm.dgpu_alt_aperture;
+ 	} else {
+ 		aperture = &fmm_ctx->gpu_mem[gpu_mem_id].gpuvm_aperture;
+ 	}

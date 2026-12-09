@@ -27,6 +27,20 @@ if [ "$SET" = next ]; then
   grep -q '"VLLM_VERSION_OVERRIDE=0.35.0+gfx803"' $C/scripts/build/vllm.sh || { echo "vllm.sh: version label not set"; exit 1; }
 fi
 cp -a $G/patches/ROCm/rocm-systems$N/patches $C/patches/rocm-systems
+# the reused rocr-clr.sh applies a fixed list of patches (Schaka's at 8fdcf7b): ours that it does not list join the
+# end of its loop, in the series' order
+for p in $(cat $G/patches/ROCm/rocm-systems$N/series); do
+  grep -qE "^    $p( \\\\)?$" $C/scripts/build/rocr-clr.sh && continue
+  python3 - "$C/scripts/build/rocr-clr.sh" "$p" <<'PY'
+import sys
+path, name = sys.argv[1], sys.argv[2]
+t = open(path).read()
+old = "    gfx803-tc-invalidate-acquire-mem\ndo"
+assert t.count(old) == 1, "rocr-clr.sh: the patch loop is not the one this was written for"
+open(path, "w").write(t.replace(old, "    gfx803-tc-invalidate-acquire-mem \\\n    " + name + "\ndo"))
+PY
+  grep -qE "^    $p$" $C/scripts/build/rocr-clr.sh || { echo "rocr-clr.sh: $p not added"; exit 1; }
+done
 cp -a $G/patches/ROCm/rocm-libraries$N/patches $C/patches/rocblas
 cp -a $G/patches/ROCm/pytorch$N/patches $C/patches/pytorch
 cp -a $G/patches/triton-lang/triton$N/patches $C/patches/triton

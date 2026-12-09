@@ -22,6 +22,7 @@ Lets ROCm 10.1's runtime start and run on Polaris cards (gfx803: Radeon RX 460-5
 | `d2h-null-dsthost` | the staged path wrote to address 0 for host-accessible device allocations |
 | `aql-ring-queue-full-workaround` | restores the GFX7/8 double-mapped AQL ring that tells a full queue from an empty one |
 | `gfx803-tc-invalidate-acquire-mem` | GFX7/8 ignore the AQL fence-scope bits: an explicit cache invalidate at command boundaries |
+| `gfx8-coherent-vram-aperture` (ours, `next/` only) | GFX7/8 have no cache type per page, and uncached VRAM (`hipDeviceMallocUncached`) was cached anyway: it now goes into the process's uncached aperture, so a running kernel sees what another device writes into it |
 
 ## Changed here
 
@@ -43,6 +44,10 @@ Built into the `next` image and run on the card ([results](../../tools/gfx803-bu
 - `gfx803-tc-invalidate-acquire-mem`: 10.2 removed `WaitForQueueSlot()` (slot reservation now waits for room)
   and turned the pending-dispatch flag into a state flag; the fence follows both.
 - The other seven merge unchanged.
+- `gfx8-coherent-vram-aperture` is ours (2026-12-09), after the eleven: libhsakmt put every VRAM allocation in the
+  cached aperture, so an RX 470 kernel never saw an NVIDIA card's writes into its VRAM (VRAMShare's NCCL bridge,
+  `XCCL_TRANSPORT=vram2`). Its header gives the measurements. The recipe's `prepare.sh` appends patches that the
+  reused `rocr-clr.sh` does not list to its loop, in the series' order.
 
 ## Apply
 

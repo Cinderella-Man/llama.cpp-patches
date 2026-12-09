@@ -9,3 +9,4 @@ d2h-staged-copy
 d2h-null-dsthost
 aql-ring-queue-full-workaround
 gfx803-tc-invalidate-acquire-mem
+gfx8-coherent-vram-aperture
