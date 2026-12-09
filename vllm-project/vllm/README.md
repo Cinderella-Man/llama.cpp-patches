@@ -20,6 +20,13 @@ vLLM 0.29.0 on Polaris cards (gfx803), fp16 only (gfx803 has no bf16): its own G
 model, which imports torchvision, so an install without torchvision (this image) failed in the warm-up of any model.
 It carries vLLM 0.35's guard back to 0.29 (import it only for a loaded MiniMax-M3 model on CUDA).
 
+`patches/0003-...` fixes the gfx803 decode attention kernel for models with more than 4 query heads per KV head
+(Yi-1.5-6B: 8; Qwen2.5-7B: 7; Qwen3-14B: 5). `gfx803_attn_split_kernel` is built with `__launch_bounds__(256, 4)` but
+was launched with a 64-thread wavefront per query head of a KV head, so above 4 the block exceeded the bound and the
+kernel did not run (`hipErrorLaunchFailure`, reported at a later call). A block now holds at most 4 rows and a KV head
+with more spans several blocks; up to 4 the launch is the same as before. Checked on an RX 470 against a PyTorch
+reference for 1, 2, 4, 5, 7, 8 and 16 query heads per KV head.
+
 ## Next: vLLM 0.35
 
 [next/](next) holds the patch ported to vLLM `v0.35.0` (`4cc0dd4`), with its own [BASE](next/BASE): four
@@ -45,6 +52,13 @@ one engine per rank (`external_launcher`) and an NVIDIA rank beside the RX 470 i
 gathered in different communicators: the ROCm rank waited 600 s for one the CUDA rank never opened. gfx803 has no
 AITER and its decode does not hinge on this call, so it gathers through PyNccl. With it, Qwen3-0.6B ran tensor
 parallel across an RTX 3080 and an RX 470 (2026-12-09), every rank giving the RTX 3080's own token ids.
+
+`next/patches/0005-...` fixes the gfx803 decode attention kernel for models with more than 4 query heads per KV head
+(Yi-1.5-6B: 8; Qwen2.5-7B: 7; Qwen3-14B: 5). `gfx803_attn_split_kernel` is built with `__launch_bounds__(256, 4)` but
+was launched with a 64-thread wavefront per query head of a KV head, so above 4 the block exceeded the bound and the
+kernel did not run (`hipErrorLaunchFailure`, reported at a later call). A block now holds at most 4 rows and a KV head
+with more spans several blocks; up to 4 the launch is the same as before. Checked on an RX 470 against a PyTorch
+reference for 1, 2, 4, 5, 7, 8 and 16 query heads per KV head.
 
 On a 4 GB card the default batch budget leaves no room for the attention kernel's spill memory: a 768-token prompt
 failed with `hipErrorLaunchOutOfResources` (`_fwd_kernel`, 4 KB of private memory per thread, "Available Free mem :

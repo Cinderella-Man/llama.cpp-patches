@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:07:30 +0100
+Subject: [PATCH] vllm: gfx803 split-KV decode attention with more than 4 query
+ heads per KV head
+
+gfx803_attn_split_kernel is compiled with __launch_bounds__(256, 4) and was
+launched with one 64-lane wavefront per query head of a KV head: a block of
+64 x num_queries_per_kv threads. Above 4 query heads per KV head the block
+exceeds the launch bound and the kernel does not run: hipErrorLaunchFailure,
+reported at a later call. Yi-1.5-6B (32 query heads on 4 KV heads) failed so in
+its first decode warm-up on a Radeon RX 470 (2026-12-09); Qwen2.5-7B (7 per KV
+head) and Qwen3-14B (5) would too. A block now holds at most 4 rows, and a KV
+head with more spans several blocks along y; up to 4 rows the launch is the
+same as before.
+
+Tested on an RX 470 against a PyTorch reference for 1, 2, 4, 5, 7, 8 and 16
+query heads per KV head: max abs diff 1.9e-4 to 2.4e-4 (the Triton path:
+2.1e-4 at 8). Before, 8 and 16 failed with hipErrorLaunchFailure.
+---
+ vllm/gfx803_kernels/gfx803_attn_split.hip | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/gfx803_kernels/gfx803_attn_split.hip b/vllm/gfx803_kernels/gfx803_attn_split.hip
+index 73738e4c4b..39fbc2e7f6 100644
+--- a/vllm/gfx803_kernels/gfx803_attn_split.hip
++++ b/vllm/gfx803_kernels/gfx803_attn_split.hip
+@@ -61,10 +61,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) gfx803_attn_split_kernel(
+     int head_slots
+ ) {
+     const int seq_idx = blockIdx.x;
+-    const int kv_head_idx = blockIdx.y;
++    // A block holds at most 256 / WARP_SIZE = 4 rows (this kernel's launch bound); a kv head with more query heads
++    // than that spans ceil(num_queries_per_kv / blockDim.y) blocks along y (see gfx803_attn_split_launch).
++    const int row_groups = (num_queries_per_kv + blockDim.y - 1) / blockDim.y;
++    const int kv_head_idx = blockIdx.y / row_groups;
+     const int split_id = blockIdx.z;
+-    const int row = threadIdx.y;   // 0 .. num_queries_per_kv-1 (real rows only)
++    const int row = (blockIdx.y % row_groups) * blockDim.y + threadIdx.y;  // 0 .. num_queries_per_kv-1
+     const int lane = threadIdx.x;  // 0 .. 63
++    if (row >= num_queries_per_kv) return;  // a whole wavefront (the last group of an uneven split); no barriers here
+ 
+     const int query_head_idx = kv_head_idx * num_queries_per_kv + row;
+     const bool head_valid = query_head_idx < num_query_heads;
+@@ -172,8 +176,15 @@ void gfx803_attn_split_launch(
+     int num_kv_splits, int head_slots,
+     void* stream
+ ) {
+-    dim3 grid(num_seqs, num_kv_heads, num_kv_splits);
+-    dim3 block(WARP_SIZE, num_queries_per_kv);
++    // One wavefront per query row, at most 256 threads (4 rows) a block: the kernel's __launch_bounds__(256, 4). A
++    // larger block does not run (hipErrorLaunchFailure, reported at a later call): 8 query heads per kv head
++    // (Yi-1.5-6B; Qwen2.5-7B has 7, Qwen3-14B 5) made 512 threads. More rows go to more blocks along y; up to 4
++    // rows the launch is the same as before.
++    const int max_rows = 256 / WARP_SIZE;
++    const int rows_per_block = num_queries_per_kv < max_rows ? num_queries_per_kv : max_rows;
++    const int row_groups = (num_queries_per_kv + rows_per_block - 1) / rows_per_block;
++    dim3 grid(num_seqs, num_kv_heads * row_groups, num_kv_splits);
++    dim3 block(WARP_SIZE, rows_per_block);
+     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+ 
+     hipLaunchKernelGGL(
+-- 
+2.53.0
+
