@@ -38,6 +38,10 @@ owner's hostMemRef.
 Changed in Cinderella-Man/patches (2026-12-08): the destination pointer now adds realDstOrigin.c[0]
 (the byte offset copyMemory computes). The version from Schaka/rocm-gfx803 8fdcf7b passed the start of the
 buffer, so a device-to-host copy into host-accessible memory at a non-zero offset landed at offset 0.
+Changed again (2026-12-09, found on the RX 470 by d2h_offset_test): the device VA is used only when the
+destination has no host pointer. For a buffer registered with hipHostRegister the device VA differs from the host
+address (0x506200000 against 0x793a10000000 on the RX 470), and the CPU memcpy in readBuffer's staging path wrote
+to the device VA: a segmentation fault on every device-to-host copy into registered memory.
 
 Ported to release/therock-10.2 (43fa692e568e) by Cinderella-Man/patches: a clean 3-way merge, the code
 unchanged. Not yet built or run on 10.2.
@@ -46,17 +50,20 @@ diff --git a/projects/clr/rocclr/device/rocm/rocvirtual.cpp b/projects/clr/roccl
 index 2779003..96b5708 100644
 --- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
-@@ -3456,7 +3456,13 @@ bool VirtualGPU::copyMemory(cl_command_type type, amd::Memory& srcMem, amd::Memo
+@@ -3456,7 +3456,16 @@ bool VirtualGPU::copyMemory(cl_command_type type, amd::Memory& srcMem, amd::Memo
          // GFX803: same as submitReadMemory -- a D2H copy into a
          // registered/locked host buffer must go through the staged
          // readBuffer, not the copy engine writing the host buffer directly.
 -        result = blitMgr().readBuffer(*srcDevMem, dstMem.getHostMem(), realSrcOrigin,
-+        // The host-visible address of a host-accessible destination is its
-+        // device VA; the owner's hostMemRef is only set for host-origin
-+        // allocations and is NULL for a device allocation that happens to be
-+        // host-accessible, so getHostMem() alone would hand readBuffer a NULL
-+        // destination.
-+        void* dstHost = dstDevMem->getDeviceMemory() + realDstOrigin.c[0];
++        // The host-visible destination: the owner's host pointer for a
++        // host-origin memory (hipHostMalloc, hipHostRegister; a registered
++        // user buffer's device VA differs from its host address), the device
++        // VA for a device allocation that happens to be host-accessible
++        // (large-BAR), whose hostMemRef is NULL; plus the copy's offset.
++        char* dstBase = dstMem.getHostMem() != nullptr
++                            ? static_cast<char*>(dstMem.getHostMem())
++                            : reinterpret_cast<char*>(dstDevMem->getDeviceMemory());
++        void* dstHost = dstBase + realDstOrigin.c[0];
 +        result = blitMgr().readBuffer(*srcDevMem, dstHost, realSrcOrigin,
                                        realSize, entire, copyMetadata);
        } else {
