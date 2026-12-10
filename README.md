@@ -14,8 +14,7 @@ for you, how it was measured, and how to apply it.
 | [vLLM](https://github.com/vllm-project/vllm) | vLLM 0.35 on a Radeon RX 6800, 6800 XT or 6900 XT (gfx1030), which AMD's vLLM image leaves out, alone or beside an NVIDIA card (tensor and pipeline parallel). With PyTorch's TunableOp about as fast as llama.cpp on these cards. One command builds the Docker image: [tools/vllm-rocm-build](tools/vllm-rocm-build) | [vllm-project/vllm](vllm-project/vllm/README.md#other-amd-chips-vllm-035-on-an-rx-6000-gfx1030) |
 
 Everything is on `main`: patches for different releases live side by side in their folders (`patches/` for the pinned
-release, `next/` for the newer one), each described in its folder's page. The `gfx803` branch is an old copy, kept
-only so earlier links work.
+release, `next/` for the newer one), each described in its folder's page.
 
 A check per project runs against that project's newest code; its badge is green when every patch still applies (and,
 where the folder says so, builds and passes the project's own tests).

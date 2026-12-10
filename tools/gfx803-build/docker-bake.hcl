@@ -1,5 +1,5 @@
 # gfx803 (Radeon RX 470-590) ROCm stack (10.1 by default; build.sh next sets the 10.2 pins) from upstream sources + the reviewed patches in
-# Cinderella-Man/patches (branch gfx803). Every source pinned by commit, the base image by digest. Local only:
+# Cinderella-Man/patches (main). Every source pinned by commit, the base image by digest. Local only:
 # nothing is pushed anywhere (tags under gfx803-local/, the final one loaded into the local Docker).
 # Stages reused unchanged from Schaka/rocm-gfx803 8fdcf7b: rocr-clr, rocblas, triton, vllm (Dockerfiles and
 # scripts/build/*.sh as reviewed); ours: python-base, pytorch, final.
