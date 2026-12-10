@@ -26,17 +26,17 @@ direct all-reduce for Intel Xe imported device memory across devices too.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp | 118 +++++++++++++++++++
- ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp    |  92 ++++++++++++++-
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp    | 104 +++++++++++++++-
  ggml/src/ggml-vulkan/ggml-vulkan-common.h    |   3 +
  ggml/src/ggml-vulkan/ggml-vulkan-types.h     |   2 +
  ggml/src/ggml-vulkan/ggml-vulkan.cpp         |  21 ++++
- 5 files changed, 233 insertions(+), 3 deletions(-)
+ 5 files changed, 243 insertions(+), 5 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
-index 778d012bc..df0250b09 100644
+index 322b9e743..5d65e711f 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
-@@ -1086,3 +1086,121 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
+@@ -1085,3 +1085,121 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
      return buf;
  }
  
@@ -159,26 +159,34 @@ index 778d012bc..df0250b09 100644
 +}
 +#endif
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
-index 322be993a..b9f08c882 100644
+index ef44102cf..3407adadb 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
-@@ -43,6 +43,7 @@ struct vk_comm_device {
+@@ -1,6 +1,7 @@
+ #include "ggml-vulkan-common.h"
+ 
+ #if !defined(_WIN32)
++#include <unistd.h>
+ #if defined(__linux__)
+ #include <pthread.h>
+ #endif
+@@ -34,6 +35,7 @@ struct vk_comm_device {
      ggml_backend_vk_context *          ctx      = nullptr;
      void *                             host_ptr = nullptr;
-     std::vector<ggml_backend_buffer_t> host_buf; // host_ptr imported into each peer
+     std::vector<ggml_backend_buffer_t> host_buf; // this device's partial as seen by each peer
 +    std::vector<ggml_backend_buffer_t> recv_buf; // P2P: [i] = this device's VRAM receive buffer as seen by device i
  
      struct {
-         PFN_vkGetSemaphoreFdKHR    get_fd    = nullptr;
-@@ -66,6 +67,7 @@ struct ggml_backend_vk_comm_context {
-     ggml_context *              tctx     = nullptr;
+         vk::Semaphore done;
+@@ -50,6 +52,7 @@ struct ggml_backend_vk_comm_context {
      ggml_tensor *               slot     = nullptr;
      bool                        disabled = false;
+     bool                        private_staging = false;
 +    bool                        p2p      = false; // GGML_VK_ALLREDUCE_P2P=1 and every device imports dma-bufs
  
-     std::thread                 thread;
+     std::vector<std::thread>    threads;
      std::chrono::nanoseconds    spin{ 200'000 };
-@@ -79,6 +81,12 @@ struct ggml_backend_vk_comm_context {
+@@ -70,6 +73,12 @@ struct ggml_backend_vk_comm_context {
  
  static void ggml_vk_comm_free_buffers(ggml_backend_vk_comm_context * comm) {
      for (vk_comm_device & d : comm->devs) {
@@ -191,8 +199,8 @@ index 322be993a..b9f08c882 100644
          for (ggml_backend_buffer_t & buf : d.host_buf) {
              ggml_backend_buffer_free(buf);
              buf = nullptr;
-@@ -89,6 +97,44 @@ static void ggml_vk_comm_free_buffers(ggml_backend_vk_comm_context * comm) {
-     comm->cap = 0;
+@@ -90,6 +99,44 @@ static ggml_backend_buffer_t ggml_vk_comm_alloc_private(vk_comm_device & d, size
+     return buffer;
  }
  
 +// P2P receive buffer layout: [round & 1][source device] slots of cap bytes
@@ -236,7 +244,7 @@ index 322be993a..b9f08c882 100644
  static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, size_t nbytes) {
      if (comm->disabled) {
          return false;
-@@ -108,6 +154,15 @@ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, siz
+@@ -114,6 +161,21 @@ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, siz
  
      const size_t n   = comm->devs.size();
      const size_t cap = GGML_PAD(nbytes, comm->align);
@@ -245,26 +253,51 @@ index 322be993a..b9f08c882 100644
 +            comm->cap = cap;
 +            return true;
 +        }
-+        GGML_LOG_WARN("ggml_vulkan: P2P all-reduce buffers failed, using host memory\n");
 +        ggml_vk_comm_free_buffers(comm);
 +        comm->p2p = false;
++        if (comm->private_staging) {
++            // the relay threads of private staging were not started
++            GGML_LOG_WARN("ggml_vulkan: P2P all-reduce buffers failed, using generic all-reduce\n");
++            comm->disabled = true;
++            return false;
++        }
++        GGML_LOG_WARN("ggml_vulkan: P2P all-reduce buffers failed, using host memory\n");
 +    }
-     for (size_t i = 0; i < n; i++) {
-         vk_comm_device & d = comm->devs[i];
-         if (posix_memalign(&d.host_ptr, comm->align, 2 * cap) != 0) {
-@@ -483,6 +538,11 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
-     if (std::all_of(comm->devs.begin(), comm->devs.end(), ggml_vk_comm_sfd_supported)) {
-         comm->mode = vk_comm_sync::sync_fd;
+     try {
+         for (vk_comm_device & d : comm->devs) {
+             if (!comm->private_staging && posix_memalign(&d.host_ptr, comm->align, 2 * cap) != 0) {
+@@ -313,7 +375,7 @@ static void ggml_vk_comm_bridge_init(ggml_backend_vk_comm_context * comm) {
+         d.bridge.done = d.ctx->device->device.createSemaphore(sci);
+         d.bridge.go   = d.ctx->device->device.createSemaphore(sci);
      }
+-    if (comm->private_staging) {
++    if (comm->private_staging && !comm->p2p) {
+         for (size_t i = 0; i < comm->devs.size(); ++i) {
+             comm->threads.emplace_back(ggml_vk_comm_relay_thread, comm, i);
+         }
+@@ -416,6 +478,12 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
+         }
+     }
+ 
 +    if (getenv("GGML_VK_ALLREDUCE_P2P") != nullptr &&
 +        std::all_of(comm->devs.begin(), comm->devs.end(), [](const vk_comm_device & d) { return d.ctx->device->external_memory_dmabuf; })) {
 +        comm->p2p = true;
 +        GGML_LOG_INFO("ggml_vulkan: all-reduce writes straight into peer VRAM (dma-buf P2P)\n");
 +    }
- 
++
      if (const char * spin = getenv("GGML_VK_ALLREDUCE_SPIN_US")) {
          comm->spin = std::chrono::microseconds(std::max(0, atoi(spin)));
-@@ -541,15 +601,37 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+     }
+@@ -465,7 +533,7 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+     const size_t    slot_offs = (round & 1) * comm->cap;
+     const size_t    slot_size = ne * ggml_type_size(wire);
+ 
+-    if (comm->private_staging) {
++    if (comm->private_staging && !comm->p2p) {
+         try {
+             std::lock_guard<std::mutex> lock(comm->mutex);
+             comm->relay_rounds.push_back({ slot_offs, slot_size, n });
+@@ -482,15 +550,37 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
          ggml_backend_vk_context * ctx = d.ctx;
          ggml_tensor *             t   = tensors[i];
          vk_buffer & tbuf = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
@@ -304,7 +337,7 @@ index 322be993a..b9f08c882 100644
              ggml_vk_buffer_copy_async(c, hbuf, slot_offs, tbuf, toffs, nbytes);
          } else {
              ggml_vk_comm_set_slot(comm->slot, t, wire, d.host_buf[i], slot_offs);
-@@ -577,7 +659,11 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+@@ -510,7 +600,11 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
              if (j == i) {
                  continue;
              }
@@ -318,7 +351,7 @@ index 322be993a..b9f08c882 100644
              ggml_vk_sync_buffers(ctx, c);
          }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-index a3908b2bf..419a8fa2b 100644
+index fe0fbca96..b42ce3ce0 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
 @@ -68,6 +68,9 @@ void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n);
@@ -332,26 +365,26 @@ index a3908b2bf..419a8fa2b 100644
  // pipelines
  size_t vk_tensor_offset(const ggml_tensor * tensor);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 4887152cf..708ac2775 100644
+index 14e8139ba..1e1d2a130 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -748,6 +748,8 @@ struct vk_device_struct {
+@@ -761,6 +761,8 @@ struct vk_device_struct {
+     uint64_t suballocation_block_size;
      uint64_t min_imported_host_pointer_alignment;
      bool external_memory_host {};
-     bool external_semaphore {};
 +    bool external_memory_fd {};
 +    bool external_memory_dmabuf {};
      bool fp16;
      bool bf16;
      bool pipeline_robustness;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 804369892..38c861b6e 100644
+index 680b0d042..824be8a4b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5040,6 +5040,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5126,6 +5126,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 device->memory_priority = true;
+             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                  device->external_memory_host = true;
-             } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
-                 device->external_semaphore = true;
 +            } else if (strcmp("VK_KHR_external_memory_fd", properties.extensionName) == 0) {
 +                device->external_memory_fd = true;
 +            } else if (strcmp("VK_EXT_external_memory_dma_buf", properties.extensionName) == 0) {
@@ -359,9 +392,9 @@ index 804369892..38c861b6e 100644
  #if defined(VK_EXT_shader_64bit_indexing)
              } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                  device->shader_64b_indexing = true;
-@@ -5425,6 +5429,12 @@ vk_device ggml_vk_get_device(size_t idx) {
-         if (device->external_semaphore) {
-             device_extensions.push_back("VK_KHR_external_semaphore_fd");
+@@ -5508,6 +5512,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+         if (device->external_memory_host) {
+             device_extensions.push_back("VK_EXT_external_memory_host");
          }
 +        if (device->external_memory_fd && device->external_memory_dmabuf) {
 +            device_extensions.push_back("VK_KHR_external_memory_fd");
@@ -372,7 +405,7 @@ index 804369892..38c861b6e 100644
  
  #if defined(VK_EXT_shader_64bit_indexing)
          VkPhysicalDeviceShader64BitIndexingFeaturesEXT shader_64bit_indexing_features {};
-@@ -18504,6 +18514,17 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
+@@ -18698,6 +18708,17 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
      return ret;
  }
  

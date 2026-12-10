@@ -18,9 +18,8 @@ the badge above is green when every patch still applies, builds, and passes llam
 
 | Patch | What it does for you | Measured | Status |
 |---|---|---|---|
-| [vulkan-iq-mmvq](patches/vulkan-iq-mmvq) | Vulkan: faster generation for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL models | Qwen3.8-27B UD-IQ3_XXS on an RTX 3080: 36 → 45 tokens/s (CUDA: 47) | stable |
-| [vulkan-allreduce-shared-vram](patches/vulkan-allreduce-shared-vram) | Vulkan, `-sm tensor`: the cards add their results in each other's video memory, not in system RAM | Tesla V100 + RTX 3090: prompts +18 %; RTX 3080 + Radeon RX 6800 XT: prompts +20 %, generation +2-4 % (against stock with vulkan-allreduce-host-shrink) | stable, needs a driver option |
-| [vulkan-allreduce-host-shrink](patches/vulkan-allreduce-host-shrink) | Vulkan, `-sm tensor` with an AMD card: generation keeps its speed after a long prompt | RTX 3080 + Radeon RX 6800 XT, after a 3,000-token prompt: 16 → 47 tokens/s | experimental |
+| [vulkan-iq-mmvq](patches/vulkan-iq-mmvq) | Vulkan: faster generation for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL models | Qwen3.8-27B UD-IQ3_XXS on an RTX 3080: 36 → 45 tokens/s (CUDA: 47); Radeon RX 6800 XT: one answer as before, four at once +43 % | stable |
+| [vulkan-allreduce-shared-vram](patches/vulkan-allreduce-shared-vram) | Vulkan, `-sm tensor`: the cards add their results in each other's video memory, not in system RAM | RTX 3080 + Radeon RX 6800 XT, against llama.cpp master: prompts +15-27 %, generation +2-5 %; Tesla V100 + RTX 3090: prompts +18 % | stable, needs a driver option |
 | [vulkan-early-exit](patches/vulkan-early-exit) | Vulkan: no crash when llama.cpp exits on NVIDIA's 615 driver | RTX 3090, empty shader cache: 9 crashes in 80 runs → 0 in 30; `llama-bench` 2 in 10 → 0 | stable |
 | [cuda-allreduce-lanes](patches/cuda-allreduce-lanes) | CUDA, `-sm tensor`: prompts at NCCL's speed and generation at llama.cpp's own all-reduce speed, together | Tesla V100 + RTX 3090: prompts 726 tokens/s (llama.cpp's own: 647), generation 34.7 (NCCL: 33.2) | stable |
 | [tp-async-allreduce](patches/tp-async-allreduce) | CUDA, `-sm tensor` on two cards: the cards exchange results while they compute (Qwen3.5 / 3.8 models) | Tesla V100 + RTX 3090: prompts +9 %; two RTX 3090s: +1 to 5 % | stable |
@@ -37,6 +36,12 @@ Some need others; `apply.sh` adds those for you:
 - `cuda-allreduce-q8` needs `cuda-allreduce-lanes` and `tp-async-allreduce`.
 - `sched-offload-peer` needs `llama-outputs-cap`.
 - `offload-peer-vramshare` needs `sched-offload-peer` and `vulkan-allreduce-shared-vram`.
+
+## Retired
+
+- **vulkan-allreduce-host-shrink** (2026-12-10): llama.cpp fixed the same slowdown its own way the same day
+  ([PR #34027](https://github.com/ggml-org/llama.cpp/pull/34027): no imported system memory on AMD cards), so it is out
+  of the series. Its folder stays, with the measurements.
 
 ## Apply and build
 

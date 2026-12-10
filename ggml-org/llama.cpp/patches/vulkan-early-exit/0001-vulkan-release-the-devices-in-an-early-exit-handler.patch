@@ -44,7 +44,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 47 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 38c861b6e..bf87e1d14 100644
+index 824be8a4b..ccf8acb3d 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -620,6 +620,16 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
@@ -72,7 +72,7 @@ index 38c861b6e..bf87e1d14 100644
  
      if (vk_instance.debug_utils_support) {
          vk::DebugUtilsObjectNameInfoEXT duoni;
-@@ -4908,6 +4919,37 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
+@@ -4996,6 +5007,37 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
  
  static void ggml_vk_device_start_keepalive(vk_device& device);
  
@@ -110,7 +110,7 @@ index 38c861b6e..bf87e1d14 100644
  vk_device ggml_vk_get_device(size_t idx) {
      VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
  
-@@ -5988,6 +6030,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -6071,6 +6113,11 @@ vk_device ggml_vk_get_device(size_t idx) {
          // publish the device only when it is fully built
          vk_instance.devices[idx] = device;
  

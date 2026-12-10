@@ -1,5 +1,8 @@
 # vulkan-allreduce-host-shrink: tensor split on Vulkan keeps its speed after a long prompt
 
+**Retired 2026-12-10:** llama.cpp master includes its own fix ([PR #34027](https://github.com/ggml-org/llama.cpp/pull/34027),
+merged 2026-12-10); this patch is no longer in the series. Kept for the measurements and the cause.
+
 **What you get:** with `-sm tensor` on Vulkan and an AMD card among the cards, generation stays at full speed after a
 long prompt. On an RTX 3080 + Radeon RX 6800 XT, Yi-1.5-6B generated 47 tokens per second after a 3,000-token prompt
 in `llama-server`, instead of 16.

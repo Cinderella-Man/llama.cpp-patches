@@ -17,7 +17,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
-index 6e13b9076..ce376cf2d 100644
+index db2c7208f..72312207a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 @@ -1,5 +1,8 @@
@@ -27,9 +27,9 @@ index 6e13b9076..ce376cf2d 100644
 +#include <cstring>
 +
  #if !defined(_WIN32)
- #include <fcntl.h>
  #include <unistd.h>
-@@ -351,6 +354,23 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
+ #if defined(__linux__)
+@@ -421,6 +424,23 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
      ggml_vk_comm_barrier_from_host(c);
  }
  
@@ -50,13 +50,13 @@ index 6e13b9076..ce376cf2d 100644
 +#endif
 +}
 +
- static bool ggml_vk_comm_sfd_supported(vk_comm_device & d) {
-     const vk_device & dev = d.ctx->device;
-     const bool mesa = dev->driver_id == vk::DriverId::eMesaRadv ||
-@@ -544,10 +564,17 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
-     if (std::all_of(comm->devs.begin(), comm->devs.end(), ggml_vk_comm_sfd_supported)) {
-         comm->mode = vk_comm_sync::sync_fd;
+ void ggml_backend_vk_comm_free(void * comm_ctx) {
+     ggml_backend_vk_comm_context * comm = static_cast<ggml_backend_vk_comm_context *>(comm_ctx);
+     // pending reductions need the thread
+@@ -484,10 +504,17 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
+         }
      }
+ 
 -    if (getenv("GGML_VK_ALLREDUCE_P2P") != nullptr &&
 +    const char * p2p_env = getenv("GGML_VK_ALLREDUCE_P2P");
 +    if (p2p_env != nullptr &&

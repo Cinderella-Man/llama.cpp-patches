@@ -35,6 +35,11 @@ overlap can hide only the first two layers' copies behind the fast card's own la
 shorter than its compute (a faster link), the overlap hides nearly all of it. That case is not measured yet. Perplexity
 was identical in every arm.
 
+With a fast second card the switch costs prompt speed either way, less through VRAMShare: RTX 3080 + Radeon RX
+6800 XT (llama.cpp `64aa64d1d`, the same model, `-ts 4,1`, 2,048-token batches), prompts 1,096 tokens per second without
+`GGML_SCHED_OFFLOAD_PEER`, 827 with it through pinned RAM, 955 through VRAMShare overlapped (3.2 GB of the RX 6800 XT
+mapped); generation 39.7 / 39.8 / 39.0; perplexity the same in all three (4.4296 / 4.4302 / 4.4302).
+
 ## Use it
 
 ```bash

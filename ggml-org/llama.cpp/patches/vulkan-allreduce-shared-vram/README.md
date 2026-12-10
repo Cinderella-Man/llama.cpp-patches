@@ -1,8 +1,8 @@
 # vulkan-allreduce-shared-vram: tensor parallel on Vulkan without the trip through system RAM
 
 **What you get:** with `-sm tensor` on Vulkan, the cards add up their results in each other's video memory instead of
-in system RAM. On a Tesla V100 + RTX 3090, prompts got 18 % faster. On an RTX 3080 + Radeon RX 6800 XT, prompts got
-20 % faster and generation 2-4 %, against stock with [vulkan-allreduce-host-shrink](../vulkan-allreduce-host-shrink).
+going through system RAM. On an RTX 3080 + Radeon RX 6800 XT, against llama.cpp master: prompts 15-27 % faster,
+generation 2-5 %. On a Tesla V100 + RTX 3090, prompts 18 % faster.
 
 **For:** two or more cards in one model with `-sm tensor` on Vulkan, which CUDA cannot pair: different generations,
 or an NVIDIA card with an AMD card.
@@ -14,6 +14,29 @@ option, and with an AMD card its `amdgpu_nv_peer` module:
 through system RAM as usual.
 
 ## Measured
+
+RTX 3080 12 GB + Radeon RX 6800 XT 16 GB (PCIe 3.0 x4 each), llama.cpp `64aa64d1d` (2026-12-10, with llama.cpp's own
+fix for tensor parallel on AMD cards, [PR #34027](https://github.com/ggml-org/llama.cpp/pull/34027)) built with and
+without this patch, measured in one session. Yi-1.5-6B f16, `-sm tensor -ts 1,1`, tokens/s:
+
+| | `llama-bench` prompt (512) / generation | `llama-server`, a 3,013-token chat prompt: reading / generating |
+|---|---|---|
+| stock | 1,402 / 49.0 | 1,361 / 47.5 |
+| this patch, switch off | 1,386 / 48.9 | |
+| **this patch, `GGML_VK_ALLREDUCE_P2P=1`** | **1,701 / 50.1** | **1,606-1,639 / 48.0-49.0** |
+
+`llama-server` answered with the same texts either way (temperature 0). Qwen3.8-27B UD-IQ4_XS on the same pair, `-ts
+3,4`, 32K context, `llama-batched-bench`, reading / generating after a prompt of:
+
+| | 4,096 tokens | 16,384 | 32,512 |
+|---|---|---|---|
+| stock | 492 / 30.2 | 454 / 29.6 | 364 / 28.4 |
+| **this patch** | **577 / 31.8** | **524 / 31.0** | **463 / 29.6** |
+
+Perplexity of the 27B (4 chunks of 512 tokens, `-b 512`): 5.7450 through the shared memory, 5.7450 through llama.cpp's
+own path.
+
+### Earlier measurements (llama.cpp before 2026-12-10)
 
 Tesla V100 (PCIe 3.0 x4) + RTX 3090 (PCIe 4.0 x16), driver 580.178.04, Qwen3.8-27B Q8_0, `-sm tensor`:
 
@@ -32,14 +55,14 @@ RTX 3080 12 GB + Radeon RX 470 4 GB, Qwen3.8-27B UD-IQ4_XS (13.4 GiB, more than 
 
 Perplexity was identical to the stock path on both pairs.
 
-**The RX 470 rows compare with stock's tensor split before
-[vulkan-allreduce-host-shrink](../vulkan-allreduce-host-shrink).** Stock's fall to 7.4 tokens/s after a long prompt has
+**The RX 470 rows compare with stock's tensor split before llama.cpp's own fix (PR #34027, or the earlier
+[vulkan-allreduce-host-shrink](../vulkan-allreduce-host-shrink)).** Stock's fall to 7.4 tokens/s after a long prompt has
 the shape of that bug: generation fell after the first long prompt and stayed flat. On the RX 6800 XT pair the bug
 alone made the same fall (49 → 17.7), and stock with the fix generated as fast as this patch (43.6 against 43.5 after
 32,512 tokens). The RX 470 pair has not been measured again with the fix, so most of its 7 → 22 is likely that bug, not
 this patch.
 
-RTX 3080 12 GB + Radeon RX 6800 XT 16 GB, Yi-1.5-6B f16, `-sm tensor -ts 1,1`, both with
+RTX 3080 12 GB + Radeon RX 6800 XT 16 GB, Yi-1.5-6B f16, `-sm tensor -ts 1,1`, llama.cpp `aace1f594`, both with
 vulkan-allreduce-host-shrink, `llama-server` chat requests, tokens/s:
 
 | | short prompt: generating | 3,013-token prompt: reading / generating |
@@ -65,12 +88,14 @@ each card's share: give the card with less memory less.
 
 ## Check it
 
-Expected in the log: `ggml_vulkan: all-reduce writes straight into peer VRAM (dma-buf P2P)`. Other lines:
+Expected in the log: `ggml_vulkan: all-reduce writes straight into peer VRAM (dma-buf P2P)`. `llama-server`,
+`llama-batched-bench` and `llama-bench` print it only with `-v`. Other lines:
 
 - `P2P all-reduce needs nvidia-drm with peer_vidmem_dmabuf=1 (VRAMShare), using host memory`: VRAMShare's
   `nvidia-drm` is not loaded (a reboot brings NVIDIA's own back unless VRAMShare's boot install is in place).
-- `P2P all-reduce buffers failed, using host memory` or `peer dma-buf not importable`: the cards cannot read each
-  other's memory yet; check the driver steps.
+- `P2P all-reduce buffers failed, using host memory` (NVIDIA cards only), `P2P all-reduce buffers failed, using
+  generic all-reduce` (with an AMD card) or `peer dma-buf not importable`: the cards cannot read each other's memory
+  yet; check the driver steps.
 
 `GGML_VK_ALLREDUCE_P2P=force` skips the `nvidia-drm` check (for a driver that shares video memory some other way).
 Without VRAMShare's `nvidia-drm`, an AMD card then stops at the first token: `radv/amdgpu: Not enough memory for
@@ -78,8 +103,12 @@ command submission.`, then `device lost on Vulkan0`.
 
 ## Limits
 
-- Three pairs tested. On the RX 6800 XT pair the gain is prompts (+20 %); generation gains 2-4 %. On the RX 470 pair
-  prompts gained nothing or lost a little.
+- Three pairs tested. On the RX 6800 XT pair the gain is mostly prompts (+15-27 %); generation gains 2-5 %. On the
+  RX 470 pair prompts gained nothing or lost a little.
+- `llama-perplexity` at its default 2,048-token batches lost the AMD card on the RTX 3080 + RX 6800 XT (`nvidia-drm`
+  logs `Failed to map NvKmsKapiMemory`, then `radv/amdgpu: Not enough memory for command submission.` and `device
+  lost`); with `-b 512` it runs. The version before 2026-12-10 does the same, so it is not new; the cause is still
+  open. `llama-server`, `llama-bench` and `llama-batched-bench` (prompts up to 32,512 tokens) ran without it.
 - On CUDA-capable pairs, CUDA with NCCL is faster than any Vulkan path.
 
 ## What it changes

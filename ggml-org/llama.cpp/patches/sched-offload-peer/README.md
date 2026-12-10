@@ -94,6 +94,10 @@ build), with the previous version of the patch: llama-bench 725 / 24.7, and the 
 ## Limits
 
 - Experimental: one machine, one model family.
+- Only for a second card much slower than the first. With a fast one it costs prompt speed: RTX 3080 + Radeon RX
+  6800 XT (llama.cpp `64aa64d1d`, Qwen3.8-27B UD-IQ4_XS, CUDA + Vulkan, `-ts 4,1`, 2,048-token batches), prompts
+  1,096 tokens per second without the switch and 827 with it, generation 39.7 either way, perplexity the same (4.4296
+  / 4.4302). Copying the RX 6800 XT's layers to the RTX 3080 takes longer than letting the RX 6800 XT compute them.
 - The weights of the slower card's layers are copied through system RAM for every prompt batch (about 2.7 GB per
   batch here), through two pinned buffers so the read and the write overlap. The fast card's slot sets the speed
   (here PCIe 3.0 x4); a faster slot shortens it. `GGML_SCHED_OFFLOAD_PEER_GENERIC_COPY=1` uses llama.cpp's own copy

@@ -15,10 +15,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 17 insertions(+), 10 deletions(-)
 
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 13ef8ce6c..fa74ee383 100644
+index b7687247f..770466964 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -2032,7 +2032,8 @@ struct ggml_backend_meta_context {
+@@ -2034,7 +2034,8 @@ struct ggml_backend_meta_context {
      void *                               comm_ctx       = nullptr;
      ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
  
@@ -28,7 +28,7 @@ index 13ef8ce6c..fa74ee383 100644
      // each all-reduce is issued asynchronously and a later subgraph waits for it only if it reads the reduced tensor,
      // so independent subgraphs in between (e.g. a model's token chunks) overlap the communication.
      typedef bool (*comm_allreduce_async_t)(void * comm_ctx, struct ggml_tensor ** tensors, int slot);
-@@ -2077,10 +2078,15 @@ struct ggml_backend_meta_context {
+@@ -2079,10 +2080,15 @@ struct ggml_backend_meta_context {
              ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
              comm_allreduce_async = (comm_allreduce_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_async");
              comm_wait            = (comm_wait_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_wait");

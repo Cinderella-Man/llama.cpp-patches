@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:52:45 +0100
+Subject: [PATCH] vulkan: keep the dequant path for single-token IQ mat-vec on
+ AMD
+
+On an RX 6800 XT (RDNA2, RADV) the new IQ MMVQ shaders made Qwen3.8-27B
+UD-IQ3_XXS generate slower (33.5 -> 30.5 t/s): the matrices with few rows
+(ffn_down, attn_output) lose more than the large ones gain. Batches
+(n > 1) keep MMVQ.
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 680b0d042..413e71520 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8010,6 +8010,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         switch (src0_type) {
+         case GGML_TYPE_Q8_0:
+             return device->architecture == vk_device_architecture::AMD_GCN;
++        // Slower than the dequant shader for single-token generation on RDNA2 (RX 6800 XT, RADV): memory-bound matrices with few rows (ffn_down, attn_output) lose more than the large ones gain
++        case GGML_TYPE_IQ2_XXS:
++        case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ3_XXS:
++        case GGML_TYPE_IQ3_S:
++        case GGML_TYPE_IQ4_NL:
++            return false;
+         default:
+             return true;
+         }
