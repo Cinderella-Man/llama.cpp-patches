@@ -1,8 +1,8 @@
 # vulkan-allreduce-shared-vram: tensor parallel on Vulkan without the trip through system RAM
 
 **What you get:** with `-sm tensor` on Vulkan, the cards add up their results in each other's video memory instead of
-going through system RAM. On an RTX 3080 + Radeon RX 6800 XT, against llama.cpp master: prompts 15-27 % faster,
-generation 2-5 %. On a Tesla V100 + RTX 3090, prompts 18 % faster.
+going through system RAM. On an RTX 3080 + Radeon RX 6800 XT, against llama.cpp master: prompts 14-22 % faster,
+generation 2-4 %. On a Tesla V100 + RTX 3090, prompts 18 % faster.
 
 **For:** two or more cards in one model with `-sm tensor` on Vulkan, which CUDA cannot pair: different generations,
 or an NVIDIA card with an AMD card.
@@ -25,13 +25,17 @@ without this patch, measured in one session. Yi-1.5-6B f16, `-sm tensor -ts 1,1`
 | this patch, switch off | 1,386 / 48.9 | |
 | **this patch, `GGML_VK_ALLREDUCE_P2P=1`** | **1,701 / 50.1** | **1,606-1,639 / 48.0-49.0** |
 
-`llama-server` answered with the same texts either way (temperature 0). Qwen3.8-27B UD-IQ4_XS on the same pair, `-ts
+`llama-server` answered with the same texts either way (temperature 0). Qwen3.8-27B UD-IQ4_XS on the same pair (a second session), `-ts
 3,4`, 32K context, `llama-batched-bench`, reading / generating after a prompt of:
 
 | | 4,096 tokens | 16,384 | 32,512 |
 |---|---|---|---|
-| stock | 492 / 30.2 | 454 / 29.6 | 364 / 28.4 |
-| **this patch** | **577 / 31.8** | **524 / 31.0** | **463 / 29.6** |
+| stock | 490 / 30.6 | 453 / 29.6 | 407 / 28.5 |
+| **this patch** | **575 / 31.5** | **524 / 30.8** | **462 / 29.7** |
+
+`llama-bench -p 512 -n 128 -r 5`, the same 27B: stock 496 / 31.3, this patch **588 / 32.5**; UD-Q5_K_S 454 / 27.8 and
+**519 / 28.8**. `llama-server`, Yi-1.5-6B, a 3,013-token prompt, in a second session: stock 1,316-1,364 / 46.5-46.6,
+this patch 1,593-1,632 / 48.1-48.2.
 
 Perplexity of the 27B (4 chunks of 512 tokens, `-b 512`): 5.7450 through the shared memory, 5.7450 through llama.cpp's
 own path.
@@ -103,7 +107,7 @@ command submission.`, then `device lost on Vulkan0`.
 
 ## Limits
 
-- Three pairs tested. On the RX 6800 XT pair the gain is mostly prompts (+15-27 %); generation gains 2-5 %. On the
+- Three pairs tested. On the RX 6800 XT pair the gain is mostly prompts (+14-22 %); generation gains 2-4 %. On the
   RX 470 pair prompts gained nothing or lost a little.
 - `llama-perplexity` at its default 2,048-token batches lost the AMD card on the RTX 3080 + RX 6800 XT (`nvidia-drm`
   logs `Failed to map NvKmsKapiMemory`, then `radv/amdgpu: Not enough memory for command submission.` and `device
