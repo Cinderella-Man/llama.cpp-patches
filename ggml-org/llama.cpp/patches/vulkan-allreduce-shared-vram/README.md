@@ -47,6 +47,9 @@ vulkan-allreduce-host-shrink, `llama-server` chat requests, tokens/s:
 | through system RAM (stock + the fix) | 48.6-49.3 | 1,345-1,367 / 46.1-47.4 |
 | **through the shared memory** | **49.7-50.4** | **1,612-1,641** / **48.2-48.3** |
 
+Qwen3.8-27B UD-IQ4_XS on the same pair, `-ts 3,4`, 32K context, after 32,512 tokens (`llama-batched-bench`), reading /
+generating: stock + vulkan-allreduce-host-shrink 411 / 28.6, through the shared memory 461 / 28.9.
+
 On llama.cpp `5c28615b8` with this collection applied (RTX 3080 + RX 470, Qwen3.8-27B UD-IQ3_XXS, `-ts 10/3`),
 generation after an 8,192-token prompt: 7.4 tokens/s through system RAM, **24.2** through the shared memory (against
 stock before the fix, as above).
