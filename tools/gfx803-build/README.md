@@ -12,7 +12,7 @@
 ## Build
 
 ```bash
-git clone -b gfx803 https://github.com/Cinderella-Man/patches.git
+git clone https://github.com/Cinderella-Man/patches.git
 patches/tools/gfx803-build/build.sh next
 ```
 

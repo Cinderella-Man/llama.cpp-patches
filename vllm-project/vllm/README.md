@@ -66,6 +66,8 @@ failed with `hipErrorLaunchOutOfResources` (`_fwd_kernel`, 4 KB of private memor
 
 ## Other AMD chips: vLLM 0.35 on an RX 6000 (gfx1030)
 
+One command builds the image from these: [tools/vllm-rocm-build](../../tools/vllm-rocm-build).
+
 [next/other-chips/](next/other-chips) holds what vLLM 0.35 built for another ROCm chip needs. Apply it instead of
 `next/patches/0001`, `0004` and `0005`, which are the gfx803 port. Never together with `next/patches/0004-...`: both
 change the same line.

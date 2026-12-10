@@ -54,3 +54,8 @@ jobs:
             git -C "$RUNNER_TEMP/vllm" am -q --3way "$PWD"/$d/patches/*.patch
             echo "$d: $(ls $d/patches/*.patch | wc -l) patches apply on $tag"
           done
+          # next/other-chips: vLLM for another AMD chip (tools/vllm-rocm-build): next's 0002 and 0003, then other-chips/*
+          git -C "$RUNNER_TEMP/vllm" reset -q --hard "$tag"
+          git -C "$RUNNER_TEMP/vllm" am -q --3way "$PWD"/vllm-project/vllm/next/patches/000[23]-*.patch \
+            "$PWD"/vllm-project/vllm/next/other-chips/*.patch
+          echo "vllm-project/vllm/next/other-chips: applies on $tag after next/patches/0002 and 0003"
