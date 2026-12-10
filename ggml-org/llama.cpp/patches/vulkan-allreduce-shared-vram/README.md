@@ -1,8 +1,8 @@
 # vulkan-allreduce-shared-vram: tensor parallel on Vulkan without the trip through system RAM
 
 **What you get:** with `-sm tensor` on Vulkan, the cards add up their results in each other's video memory instead of
-in system RAM. On a Tesla V100 + RTX 3090, prompts got 18 % faster. On an RTX 3080 + Radeon RX 470, generation after
-a 32,000-token prompt stayed at 22 tokens per second instead of falling to 7.
+in system RAM. On a Tesla V100 + RTX 3090, prompts got 18 % faster. On an RTX 3080 + Radeon RX 6800 XT, prompts got
+20 % faster and generation 2-4 %, against stock with [vulkan-allreduce-host-shrink](../vulkan-allreduce-host-shrink).
 
 **For:** two or more cards in one model with `-sm tensor` on Vulkan, which CUDA cannot pair: different generations,
 or an NVIDIA card with an AMD card.
@@ -32,8 +32,24 @@ RTX 3080 12 GB + Radeon RX 470 4 GB, Qwen3.8-27B UD-IQ4_XS (13.4 GiB, more than 
 
 Perplexity was identical to the stock path on both pairs.
 
+**The RX 470 rows compare with stock's tensor split before
+[vulkan-allreduce-host-shrink](../vulkan-allreduce-host-shrink).** Stock's fall to 7.4 tokens/s after a long prompt has
+the shape of that bug: generation fell after the first long prompt and stayed flat. On the RX 6800 XT pair the bug
+alone made the same fall (49 → 17.7), and stock with the fix generated as fast as this patch (43.6 against 43.5 after
+32,512 tokens). The RX 470 pair has not been measured again with the fix, so most of its 7 → 22 is likely that bug, not
+this patch.
+
+RTX 3080 12 GB + Radeon RX 6800 XT 16 GB, Yi-1.5-6B f16, `-sm tensor -ts 1,1`, both with
+vulkan-allreduce-host-shrink, `llama-server` chat requests, tokens/s:
+
+| | short prompt: generating | 3,013-token prompt: reading / generating |
+|---|---|---|
+| through system RAM (stock + the fix) | 48.6-49.3 | 1,345-1,367 / 46.1-47.4 |
+| **through the shared memory** | **49.7-50.4** | **1,612-1,641** / **48.2-48.3** |
+
 On llama.cpp `5c28615b8` with this collection applied (RTX 3080 + RX 470, Qwen3.8-27B UD-IQ3_XXS, `-ts 10/3`),
-generation after an 8,192-token prompt: 7.4 tokens/s through system RAM, **24.2** through the shared memory.
+generation after an 8,192-token prompt: 7.4 tokens/s through system RAM, **24.2** through the shared memory (against
+stock before the fix, as above).
 
 ## Use it
 
@@ -59,7 +75,8 @@ command submission.`, then `device lost on Vulkan0`.
 
 ## Limits
 
-- Two pairs tested. Prompts gain little or lose on the AMD pair; the gain is generation after long prompts.
+- Three pairs tested. On the RX 6800 XT pair the gain is prompts (+20 %); generation gains 2-4 %. On the RX 470 pair
+  prompts gained nothing or lost a little.
 - On CUDA-capable pairs, CUDA with NCCL is faster than any Vulkan path.
 
 ## What it changes

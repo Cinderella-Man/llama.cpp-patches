@@ -1,0 +1,5 @@
+summary="Vulkan -sm tensor with an AMD card: generation keeps its speed after a long prompt"
+backend="vulkan"
+status="experimental"
+depends=""
+switches=""

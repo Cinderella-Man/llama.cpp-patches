@@ -1,0 +1,46 @@
+From 6d3bfffacb5501cd5df9a746548f1f50e14a56a3 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:10:00 +0100
+Subject: [PATCH] vulkan: tensor split all-reduce: shrink the shared host
+ buffer after the prompt
+
+The shared host buffer grows to the largest reduction (a 512-token ubatch of
+a 4096-wide model: 8 MiB a slot) and never shrank. Imported host memory is a
+userptr BO on amdgpu, and the kernel re-validates every userptr BO's pages at
+each command submission (RADV puts every BO in each submission), so after one
+long prompt every generated token paid for the whole buffer on an AMD device.
+RTX 3080 + Radeon RX 6800 XT, Yi-1.5-6B f16, -sm tensor: generation fell from
+49 to 19 tokens/s after a 1,024-token prompt and stayed there; bpftrace showed
+0.55 s of every second in amdgpu_hmm_range_get_pages. Reallocate to the needed
+size once a reduction is 1 MiB or smaller again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 322be993a..73198e852 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -90,10 +90,16 @@ static void ggml_vk_comm_free_buffers(ggml_backend_vk_comm_context * comm) {
+ }
+ 
+ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, size_t nbytes) {
++    // Once the reductions are small again (generation after a prompt), a buffer grown for the prompt's batches goes
++    // back to the size they need: imported host memory is a userptr BO on amdgpu, re-validated page by page at every
++    // submission (RADV lists every BO), so a large one slowed every later token on an AMD device.
++    static constexpr size_t shrink_below = 1024 * 1024;
++
+     if (comm->disabled) {
+         return false;
+     }
+-    if (nbytes <= comm->cap) {
++    const bool shrink = comm->cap > shrink_below && nbytes <= shrink_below;
++    if (nbytes <= comm->cap && !shrink) {
+         return true;
+     }
+     auto fail = [comm]() {
+-- 
+2.53.0
+
