@@ -12,7 +12,9 @@ measured.
 **Upstream:** the same bug is [llama.cpp issue #33332](https://github.com/ggml-org/llama.cpp/issues/33332), reported
 first (2026-11-29, 4 x RX 580) with a similar shrink fix, and a second report there found the same cause. The Vulkan
 backend's maintainer fixes it another way in [PR #34027](https://github.com/ggml-org/llama.cpp/pull/34027) (private
-staging buffers for AMD, no imported host memory). Once that is merged, this patch is not needed.
+staging buffers for AMD, no imported host memory). On the same RTX 3080 + RX 6800 XT, that PR fixed it as well,
+with no measurable cost (generation after a 1,024-token prompt 48.8; fresh 49.05). Once it is merged, this patch is
+not needed.
 
 ## Measured
 
