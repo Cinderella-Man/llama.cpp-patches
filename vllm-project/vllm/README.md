@@ -84,8 +84,9 @@ Tested on an RTX 3080 + Radeon RX 6800 XT (2026-12-10). The AMD side: vLLM v0.35
 gfx1030: every kernel fails with `invalid kernel file` until AMD's three packages `amd_torch_device_gfx1030`
 (2.14.0+rocm10.2.0), `rocm_sdk_device_gfx1030` (10.2.0) and `amd_torchvision_device_gfx1030` (0.29.0+rocm10.2.0) from
 `https://stable.repo.amd.com/rocm/whl-next` are installed in it. Qwen3-0.6B and Yi-1.5-6B fp16, tensor and pipeline
-parallel across both cards: every rank's tokens equal the RX 6800 XT alone. Slow on this card: Yi-1.5-6B fp16
-generated 11 tokens/s on the RX 6800 XT alone, where llama.cpp's Vulkan backend gives 35.
+parallel across both cards: every rank's tokens equal the RX 6800 XT alone. Yi-1.5-6B fp16 generated 11 tokens/s on
+the RX 6800 XT alone (llama.cpp's Vulkan backend: 35) until PyTorch's TunableOp was on: then 30 alone and 49 across
+both cards ([how](../../tools/vllm-rocm-build/README.md#run-it-fast)).
 
 ## Apply
 
