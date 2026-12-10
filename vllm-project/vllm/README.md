@@ -64,6 +64,27 @@ On a 4 GB card the default batch budget leaves no room for the attention kernel'
 failed with `hipErrorLaunchOutOfResources` (`_fwd_kernel`, 4 KB of private memory per thread, "Available Free mem :
 0 MB"). `max_num_batched_tokens=1024` with 128 KV blocks (2,048 tokens) left it room: 3.6 of the 4 GB in use.
 
+## Other AMD chips: vLLM 0.35 on an RX 6000 (gfx1030)
+
+[next/other-chips/](next/other-chips) holds what vLLM 0.35 built for another ROCm chip needs. Apply it instead of
+`next/patches/0001`, `0004` and `0005`, which are the gfx803 port. Never together with `next/patches/0004-...`: both
+change the same line.
+
+`next/other-chips/0001-...` does for any ROCm chip what `next/patches/0004-...` does on gfx803, behind a variable.
+With `VLLM_ROCM_ALL_GATHER_PYNCCL=1` a ROCm rank gathers through vLLM's PyNccl, as a CUDA rank does. Without it,
+tensor parallel across an NVIDIA and an AMD card stops at the first logits gather: the ROCm rank waits 600 s for a
+communicator the CUDA rank never opens. Unset, vLLM behaves as before. VRAMShare's `run-pair.sh` and `run-group.sh` set
+it on both sides. It applies to plain v0.35.0, an installed one too: `patch -p1 -d <site-packages> < 0001-...patch`.
+
+Tested on an RTX 3080 + Radeon RX 6800 XT (2026-12-10). The AMD side: vLLM v0.35.0 with `next/patches/0002-...`,
+`0003-...` and this, built with `PYTORCH_ROCM_ARCH=gfx1030` on AMD's image
+`rocm/vllm:rocm10.2.0_ubuntu24.04_py3.14-pytorch_2.14.0_vllm-0.32.0`. That image also lacks PyTorch's own kernels for
+gfx1030: every kernel fails with `invalid kernel file` until AMD's three packages `amd_torch_device_gfx1030`
+(2.14.0+rocm10.2.0), `rocm_sdk_device_gfx1030` (10.2.0) and `amd_torchvision_device_gfx1030` (0.29.0+rocm10.2.0) from
+`https://stable.repo.amd.com/rocm/whl-next` are installed in it. Qwen3-0.6B and Yi-1.5-6B fp16, tensor and pipeline
+parallel across both cards: every rank's tokens equal the RX 6800 XT alone. Slow on this card: Yi-1.5-6B fp16
+generated 11 tokens/s on the RX 6800 XT alone, where llama.cpp's Vulkan backend gives 35.
+
 ## Apply
 
 ```bash

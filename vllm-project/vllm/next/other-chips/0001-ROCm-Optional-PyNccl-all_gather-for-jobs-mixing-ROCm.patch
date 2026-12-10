@@ -1,0 +1,48 @@
+From 59da4bc0f4a42cac5eec17e146b1cc22056661d0 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:28:22 +0100
+Subject: [PATCH] [ROCm] Optional PyNccl all_gather for jobs mixing ROCm and
+ CUDA ranks
+
+ROCm routes all_gather through torch.distributed (the base class) for speed,
+CUDA through PyNccl. In one job across an NVIDIA and an AMD card over an
+NCCL-compatible bridge, the ROCm rank then starts a second communicator the
+CUDA rank never joins, and tensor parallel deadlocks at the first logits
+gather. VLLM_ROCM_ALL_GATHER_PYNCCL=1 keeps ROCm on PyNccl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../device_communicators/cuda_communicator.py          | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 1d938970b2..a2da1056eb 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ 
++import os
++
+ import torch
+ from torch.distributed import ProcessGroup
+ 
+@@ -513,7 +515,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         # which adds a per-call output allocation and (for dim != 0) an extra
+         # copy on every step. This is on the hot path for TP forward passes, so
+         # keep ROCm on the base-class collective to avoid a decode regression.
+-        if current_platform.is_rocm():
++        # VLLM_ROCM_ALL_GATHER_PYNCCL=1 keeps ROCm on PyNccl as on CUDA: in a job
++        # whose ranks mix ROCm and CUDA builds over one NCCL-compatible library
++        # (an NCCL bridge across vendors), every rank must make the same calls;
++        # the base-class path would start a second communicator on ROCm only.
++        if current_platform.is_rocm() and (
++            os.environ.get("VLLM_ROCM_ALL_GATHER_PYNCCL", "0") != "1"
++        ):
+             out = self._maybe_aiter_all_gather(input_, dim)
+             if out is not None:
+                 return out
+-- 
+2.53.0
+
