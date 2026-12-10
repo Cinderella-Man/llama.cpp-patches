@@ -9,6 +9,11 @@ measured.
 
 **Needs:** nothing else. It works with or without `vulkan-allreduce-shared-vram`.
 
+**Upstream:** the same bug is [llama.cpp issue #33332](https://github.com/ggml-org/llama.cpp/issues/33332), reported
+first (2026-11-29, 4 x RX 580) with a similar shrink fix, and a second report there found the same cause. The Vulkan
+backend's maintainer fixes it another way in [PR #34027](https://github.com/ggml-org/llama.cpp/pull/34027) (private
+staging buffers for AMD, no imported host memory). Once that is merged, this patch is not needed.
+
 ## Measured
 
 RTX 3080 12 GB + Radeon RX 6800 XT 16 GB (both on PCIe 3.0 x4), Yi-1.5-6B f16, `-sm tensor -ts 1,1`, Vulkan on both
