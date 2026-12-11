@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
-Date: Fri, 11 Dec 2026 20:21:42 +0100
+Date: Fri, 11 Dec 2026 22:50:20 +0100
 Subject: [PATCH 3/4] BlockSwap: park the swapped blocks on an AMD card
  (SEEDVR2_BLOCKSWAP_PARK=amd)
 
@@ -14,19 +14,19 @@ card reads it, slower across a chipset). Parked blocks ignore moves (a model mov
 where they are); when the model is deleted their memory goes back to the AMD card.
 
 RTX 3060 12 GB + Radeon RX 6800 XT 16 GB (behind the chipset), 8 GB RAM, the 7B fp16 model, 720p, 33 frames: upscaling
-19.3 s pushed, 34.0 read by the 3060, 28.5 streamed from the NVMe, 29.3 from an RTX 3090 on NVIDIA's stock driver;
-outputs bit-identical.
+19.3 s pushed by the Radeon, 20.0 streamed from a PCIe 4.0 NVMe, 29.2 from an RTX 3090 on NVIDIA's stock driver, 33.8
+read by the 3060; outputs bit-identical.
 ---
- src/optimization/blockswap.py | 70 ++++++++++++++++++++++++++++++++---
- 1 file changed, 65 insertions(+), 5 deletions(-)
+ src/optimization/blockswap.py | 66 +++++++++++++++++++++++++++++------
+ 1 file changed, 55 insertions(+), 11 deletions(-)
 
 diff --git a/src/optimization/blockswap.py b/src/optimization/blockswap.py
-index 7d059b4..e028ff9 100644
+index 89370a4..3e9e055 100644
 --- a/src/optimization/blockswap.py
 +++ b/src/optimization/blockswap.py
-@@ -151,7 +151,18 @@ def _log_swap_timing(debug, t_start: Optional[float], component_id, component_ty
- # of the gain there. SEEDVR2_BLOCKSWAP_PIN=1 pins the parked tensors (registered with CUDA where they are) so the
- # copies from the CPU overlap too: a few seconds once, about a second less per batch afterwards (long videos).
+@@ -153,7 +153,18 @@ def _log_swap_timing(debug, t_start: Optional[float], component_id, component_ty
+ # tensors in RAM (registered with CUDA where they are), so their copies need no staging: a few seconds once, worth it
+ # for long videos.
  def _prefetch_enabled() -> bool:
 -    return os.environ.get("SEEDVR2_BLOCKSWAP_PREFETCH", "1") != "0"
 +    return os.environ.get("SEEDVR2_BLOCKSWAP_PREFETCH", "1") != "0" or bool(os.environ.get("SEEDVR2_BLOCKSWAP_PARK"))
@@ -44,7 +44,7 @@ index 7d059b4..e028ff9 100644
  
  
  def _pin_in_place(t: torch.Tensor, registered: list) -> bool:
-@@ -178,6 +189,21 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
+@@ -180,6 +191,19 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
          for t in list(block.parameters()) + list(block.buffers()):
              count[id(t)] = count.get(id(t), 0) + 1
      pin = torch.device(offload_device).type == "cpu" and os.environ.get("SEEDVR2_BLOCKSWAP_PIN", "0") == "1"
@@ -58,15 +58,13 @@ index 7d059b4..e028ff9 100644
 +        if os.environ.get("VRAMSHARE_PARK_PUSH", "1") != "0":
 +            try:
 +                park.enable_push()  # the AMD card writes each block into the main card (faster across a chipset)
-+                from concurrent.futures import ThreadPoolExecutor
-+                model._prefetch_pool = ThreadPoolExecutor(1, thread_name_prefix="seedvr2-park-fetch")
 +            except RuntimeError as e:
 +                debug.log(f"BlockSwap park: the main card reads the parked blocks ({e})", category="blockswap", force=True)
 +    parked_mb = 0.0
      registered = getattr(model, '_prefetch_registered', [])
      model._prefetch_registered = registered
      pinned_mb, kept = 0.0, 0
-@@ -189,7 +215,10 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
+@@ -191,7 +215,10 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
                      t.data = t.data.to(device)
                  kept += 1
                  continue
@@ -78,7 +76,7 @@ index 7d059b4..e028ff9 100644
                  try:
                      _pin_in_place(t, registered)
                      pinned_mb += t.numel() * t.element_size() / (1024 * 1024)
-@@ -199,11 +228,16 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
+@@ -201,6 +228,9 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
                      pin = False
              parked.append(t)
          block._prefetch_parked = parked
@@ -88,6 +86,9 @@ index 7d059b4..e028ff9 100644
      model._prefetch_pending = {}
      model._prefetch_done = []
      model._prefetch_stream = torch.cuda.Stream(device=torch.device(device))
+@@ -211,7 +241,9 @@ def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debu
+         model._prefetch_ring = [(torch.empty(_STAGE_BYTES, dtype=torch.uint8, pin_memory=True), torch.cuda.Event())
+                                 for _ in range(2)]
      debug.log(f"BlockSwap prefetch: {len(swapped)} blocks, next block copied during the current one, no copy back"
 -              + (f", {pinned_mb:.0f}MB pinned" if pinned_mb else "") + (f", {kept} shared tensors kept on GPU" if kept else ""),
 +              + (f", {pinned_mb:.0f}MB pinned" if pinned_mb else "") + (f", {kept} shared tensors kept on GPU" if kept else "")
@@ -96,48 +97,44 @@ index 7d059b4..e028ff9 100644
                category="blockswap", force=True)
  
  
-@@ -215,12 +249,22 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
-     offloaded and brought back) is still copied from where it is.
+@@ -266,6 +298,7 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
      """
      stream = model._prefetch_stream
+     parked = [t.data for t in block._prefetch_parked]
 +    park = getattr(model, '_prefetch_park', None)
-+    if park is not None and park.push:
-+        # the parking card writes the block into the main card from a worker thread; bind waits for it
-+        with torch.cuda.stream(stream):
-+            parked = [t.data for t in block._prefetch_parked]
+ 
+     nxt = getattr(block, '_block_idx', -1) + 1
+     ahead = model.blocks[nxt]._prefetch_parked if 0 < nxt < len(model.blocks) and \
+@@ -273,14 +306,17 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
+ 
+     def work():
+         with torch.cuda.stream(stream):
+-            copies = []
+-            for src in parked:
+-                w = torch.empty_like(src, device=model.main_device)
+-                if src.device.type == "cpu" and model._prefetch_ring and not src.is_pinned():
 +            copies = [torch.empty_like(src, device=model.main_device) for src in parked]
-+        return model._prefetch_pool.submit(park.fetch, copies, parked, stream), parked, copies
-     with torch.cuda.stream(stream):
-         parked, copies = [], []
-         for t in block._prefetch_parked:
-             src = t.data
-             w = torch.empty_like(src, device=model.main_device)
--            w.copy_(src, non_blocking=True)
-+            if park is not None and src.device == w.device:
-+                park.copy_(w, src, stream)  # from the parking card, with a copy engine
-+            else:
-+                w.copy_(src, non_blocking=True)
-             parked.append(src)
-             copies.append(w)
-         event = torch.cuda.Event()
-@@ -232,6 +276,10 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
- def _bind_block(model: torch.nn.Module, block: torch.nn.Module, event, parked, copies) -> None:
-     """Point the block at its working copies once they are complete (the compute stream waits, not the host)."""
-     current = torch.cuda.current_stream(torch.device(model.main_device))
-+    if hasattr(event, 'result'):  # pushed by the parking card: its copies are queued once the worker is done
-+        event.result()
-+        event = torch.cuda.Event()
-+        event.record(model._prefetch_stream)
-     current.wait_event(event)
-     for t, w in zip(block._prefetch_parked, copies):
-         t.data = w
-@@ -993,7 +1041,19 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
-     # 1. Restore block forward methods
-     for ptr in getattr(model, '_prefetch_registered', []):
++            if park is not None and park.push:
++                park.fetch(copies, parked, stream)  # the parking card writes the block into the main card
++                return copies
++            for src, w in zip(parked, copies):
++                if park is not None and src.device == w.device:
++                    park.copy_(w, src, stream)  # read from the parking card, with a copy engine
++                elif src.device.type == "cpu" and model._prefetch_ring and not src.is_pinned():
+                     _staged_copy(model, w, src, stream)
+                 else:
+                     w.copy_(src, non_blocking=True)
+-                copies.append(w)
+         _readahead([t.data for t in ahead])  # the block after: its pages on their way while this one computes
+         return copies
+ 
+@@ -1058,9 +1094,17 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
          torch.cuda.cudart().cudaHostUnregister(ptr)
--    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered'):
-+    pool = getattr(model, '_prefetch_pool', None)
-+    if pool is not None:
+     pool = getattr(model, '_prefetch_pool', None)
+     if pool is not None:
+-        pool.shutdown(wait=True)
+-    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered', '_prefetch_pool',
+-                 '_prefetch_ring'):
 +        pool.shutdown(wait=True)  # no fetch in flight once the parking card's memory goes back
 +    park = getattr(model, '_prefetch_park', None)
 +    if park is not None and hasattr(model, 'blocks'):
@@ -148,7 +145,7 @@ index 7d059b4..e028ff9 100644
 +            block.__dict__.pop('_apply', None)
 +        park.reset()
 +    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered', '_prefetch_park',
-+                 '_prefetch_pool'):
++                 '_prefetch_pool', '_prefetch_ring'):
          if hasattr(model, attr):
              delattr(model, attr)
      if hasattr(model, 'blocks'):

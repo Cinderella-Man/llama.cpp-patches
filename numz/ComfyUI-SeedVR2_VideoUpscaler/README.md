@@ -2,9 +2,9 @@
 
 **What you get:** SeedVR2 upscales video faster when its model does not fit your graphics card, and when you have more
 than one card. With the model's blocks kept on a second RTX 3090 and the VAE's tiles shared with the other cards, a
-720p clip took 31 s instead of 44, a 1080p clip 61 s instead of 95. With a spare AMD card holding the model, an
-RTX 3060 12 GB with 8 GB of RAM runs SeedVR2's 7B model, faster than from its NVMe. Every output is the same, bit for
-bit, as SeedVR2's own with the same settings.
+720p clip took 31 s instead of 44, a 1080p clip 61 s instead of 95. An RTX 3060 12 GB with 8 GB of RAM runs
+SeedVR2's 7B model at the card's own speed, with the weights streamed from the NVMe or held by a spare AMD card. Every
+output is the same, bit for bit, as SeedVR2's own with the same settings.
 
 **For:** [SeedVR2](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) with BlockSwap on (`blocks_to_swap` above
 0, an offload device set), in ComfyUI or from its command line, on NVIDIA cards. Patch 0004 helps only with a second
@@ -32,8 +32,8 @@ The upscaling phase, the one BlockSwap works in:
 
 | Blocks kept in | 720p: as released → 0001 → + 0002 | 1080p (tiled VAE) → 0001 | 720p, 99 frames → 0001 → + 0002 |
 |---|---|---|---|
-| system RAM | 16.7 → 8.9 → 8.8 | 25.5 → 17.8 | 50.6 → 26.2 → 26.1 (22.1 with `SEEDVR2_BLOCKSWAP_PIN=1`) |
-| a second RTX 3090, with CUDA P2P | 13.1 → 10.8 → **7.4** | 22.2 → 20.0 | 32.4 → 25.6 → **22.3** |
+| system RAM | 16.7 → 8.3 → 8.4 | 25.5 → 17.2 | 50.6 → 24.4 → 24.9 (22.1 with `SEEDVR2_BLOCKSWAP_PIN=1`) |
+| a second RTX 3090, with CUDA P2P | 13.1 → 10.8 → **7.5** | 22.2 → 20.0 | 32.4 → 25.5 → **22.3** |
 | a second RTX 3090, NVIDIA's stock driver with [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md) | 13.4 → 12.4 | 22.5 → 21.1 | 33.4 → 29.6 |
 | the same with `PYTORCH_CUDA_ALLOC_CONF=backend:native` | 10.8 → **7.4** | 19.9 | 25.5 |
 
@@ -49,7 +49,7 @@ decoding on the card that held it), each against the same tiles on one card:
 - From SeedVR2 as released to all four patches, the second card holding the blocks: 720p 44 → 31 s, 1080p 95 → 61 s,
   99 frames 113 → 80 s.
 - With 0001, system RAM is about as good as a second card on a machine with RAM to spare; with 0002 the second card
-  is ahead again for one batch (7.4 against 8.8 s), and pinned RAM catches up on long clips.
+  is ahead again for one batch (7.5 against 8.4 s), and pinned RAM catches up on long clips.
 - One card's VAE did not get faster: cuDNN's algorithm search, larger split limits and `--compile_vae` were slower or
   ran out of memory; other tile sizes changed little.
 
@@ -60,15 +60,21 @@ lanes (PCIe 3.0 x4). VAE in 512 px tiles (1024 px decoding runs a 12 GB card out
 
 | Blocks kept in (720p, 33 frames) | upscaling | whole run |
 |---|---|---|
-| **the RX 6800 XT, 0003, pushed by it** | **19.3** | **102** |
-| the NVMe, memory-mapped (`--dit_offload_device cpu`, 0001) | 28.5 | 111 |
-| an RTX 3090 on NVIDIA's stock driver (0001, 0002) | 29.3 | 112 |
-| the RX 6800 XT, 0003, read by the 3060 | 34.0 | 119 |
-| 99 frames: RX pushed / RX read / NVMe | **57.4** / 100.5 / 83.8 | **287** / 330 / 310 |
+| **the RX 6800 XT, 0003, pushed by it** | **19.3** | **103** |
+| **the NVMe, memory-mapped (`--dit_offload_device cpu`, 0001)**: a PCIe 4.0 Samsung 980 PRO | **20.0** | **102** |
+| an RTX 3090 on NVIDIA's stock driver | 29.2 | 112 |
+| the RX 6800 XT, 0003, read by the 3060 | 33.8 | 118 |
+| 99 frames: RX pushed / NVMe / RTX 3090 | **57.3** / **59.4** / 87.5 | 287 / 286 / 315 |
 
-- The 3060's own computation takes about 19 s per batch: every other place for the blocks kept it waiting.
+- The 3060's own computation takes about 19 s per batch. The Radeon writing the blocks and the NVMe read through
+  0001's pinned buffers both deliver them in time: a tie. The RTX 3090 (its copies staged through RAM by NVIDIA's
+  driver) and the 3060 reading the Radeon across the chipset keep it waiting. With an RTX 3090 you would rather run
+  SeedVR2 on the 3090 itself.
 - Pushed means the AMD card's own copy queue writes each block into the 3060 (2.98 GiB/s), which needs VRAMShare's
   `nvidia-drm` option; without it the 3060 reads the AMD card's memory, slowly across a chipset (1.04 GiB/s).
+- First measured with the NVMe at 28.5 s: 0001 then issued the file's copies from the main thread, where CUDA's copy
+  from pageable memory held back the computation. Fixed in 0001 before the numbers above; the drive reads the file at
+  5.7 GB/s on its own.
 - The model file (16.5 GB) is mapped whole: on 8 GB of RAM and 4 GB of swap Linux refuses that by default, with any
   offload device. `sudo sysctl vm.overcommit_memory=1` for the run (or more swap) lets it load.
 - On 99 frames the parked runs ended with about 640 MB of RAM free, 1 GB less than with the RTX 3090 holding the
