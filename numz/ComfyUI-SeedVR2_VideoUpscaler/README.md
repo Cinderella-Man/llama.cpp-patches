@@ -1,11 +1,14 @@
 # SeedVR2 patches
 
-**What you get:** SeedVR2's BlockSwap, which keeps the model's blocks off your graphics card when the model does not
-fit it, runs much faster. With the blocks in system RAM, upscaling took half the time (720p: 16.7 → 8.9 s); with the
-blocks on a second graphics card, 18-21 % less. Every output video is the same, bit for bit.
+**What you get:** SeedVR2 upscales video faster when its model does not fit your graphics card, and when you have more
+than one card. With the model's blocks kept on a second RTX 3090 and the VAE's tiles shared with the other cards, a
+720p clip took 31 s instead of 44, a 1080p clip 61 s instead of 95. With a spare AMD card holding the model, an
+RTX 3060 12 GB with 8 GB of RAM runs SeedVR2's 7B model, faster than from its NVMe. Every output is the same, bit for
+bit, as SeedVR2's own with the same settings.
 
 **For:** [SeedVR2](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) with BlockSwap on (`blocks_to_swap` above
-0, an offload device set), in ComfyUI or from its command line, on NVIDIA cards.
+0, an offload device set), in ComfyUI or from its command line, on NVIDIA cards. Patch 0004 helps only with a second
+NVIDIA card; patch 0003 needs an AMD card and [VRAMShare](https://github.com/Cinderella-Man/vramshare).
 
 **Needs:** `git` and SeedVR2 installed as a git checkout (ComfyUI's `custom_nodes/seedvr2_videoupscaler`).
 
@@ -14,52 +17,97 @@ blocks on a second graphics card, 18-21 % less. Every output video is the same, 
 | Patch | What it does for you | Status |
 |---|---|---|
 | `0001-BlockSwap-copy-the-next-block-in-...` | BlockSwap copies the next block onto the card while the current one computes, and no longer copies each block back afterwards (the weights never change) | stable |
+| `0002-Load-the-DiT-in-the-background-...` | the model is loaded onto its offload device (RAM or another card) while the VAE encodes the frames, so the upscaling no longer starts with a wait | stable |
+| `0003-BlockSwap-park-the-swapped-blocks-on-an-AMD-card-...` | the model's blocks can live on a spare AMD card instead of in RAM (`SEEDVR2_BLOCKSWAP_PARK=amd`) | experimental |
+| `0004-VAE-share-the-tiles-...` | tiled encoding and decoding share their tiles with other NVIDIA cards (`SEEDVR2_VAE_HELPERS`, `SEEDVR2_VAE_ENCODE_HELPERS`) | experimental |
 
 ## Measured
 
 SeedVR2's 7B model (fp16, 15.6 GB) with all 36 blocks swapped, upscaling a 480x272 clip with SeedVR2's command line,
-33 frames per batch. Three RTX 3090s, each on PCIe 4.0 x8, 121 GB of RAM. Seconds for the upscaling phase, the one
-BlockSwap works in, without → with the patch:
+33 frames per batch. Seconds.
 
-| Blocks kept in | 720p | 1080p (tiled VAE) | 720p, 99 frames |
+### Three RTX 3090s, PCIe 4.0 x8 each, 121 GB of RAM (0001, 0002, 0004)
+
+The upscaling phase, the one BlockSwap works in:
+
+| Blocks kept in | 720p: as released → 0001 → + 0002 | 1080p (tiled VAE) → 0001 | 720p, 99 frames → 0001 → + 0002 |
 |---|---|---|---|
-| system RAM | 16.7 → **8.9** | 25.5 → **17.8** | 50.6 → **26.2** |
-| a second RTX 3090, with CUDA P2P | 13.1 → **10.8** | 22.2 → **20.0** | 32.4 → **25.6** |
+| system RAM | 16.7 → 8.9 → 8.8 | 25.5 → 17.8 | 50.6 → 26.2 → 26.1 (22.1 with `SEEDVR2_BLOCKSWAP_PIN=1`) |
+| a second RTX 3090, with CUDA P2P | 13.1 → 10.8 → **7.4** | 22.2 → 20.0 | 32.4 → 25.6 → **22.3** |
 | a second RTX 3090, NVIDIA's stock driver with [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md) | 13.4 → 12.4 | 22.5 → 21.1 | 33.4 → 29.6 |
-| the same with `PYTORCH_CUDA_ALLOC_CONF=backend:native` | **10.8** | **19.9** | **25.5** |
+| the same with `PYTORCH_CUDA_ALLOC_CONF=backend:native` | 10.8 → **7.4** | 19.9 | 25.5 |
 
-- The whole clip finished sooner too: 720p from RAM in 40 s instead of 49, 99 frames in 107 s instead of 132.
-- **System RAM is now as good as a second card** when the machine has RAM to spare: faster for one batch (the second
-  card first has to receive the whole model), the second card about 15 % faster for each further batch.
-- On an RTX 3060 12 GB with only 8 GB of RAM, the patched BlockSwap ran the 7B model with its blocks read straight
-  from the NVMe (memory-mapped, `--dit_offload_device cpu`): 27 s of upscaling at 720p, VAE in 512 px tiles. That
-  machine needed `sudo sysctl vm.overcommit_memory=1` to map the 16.5 GB model file at all, patched or not. Unpatched,
-  BlockSwap copies every block back into RAM after it runs (not tried on 8 GB).
-- Encoding and decoding the frames do not change.
+The VAE with 0004, its tiles shared with the other two cards (encoding on the card that does not hold the model,
+decoding on the card that held it), each against the same tiles on one card:
 
-How a block moves now: its tensors stay on the offload device; a copy is made on the graphics card on a separate
-CUDA stream while the previous block computes; after the block has run, that copy is dropped. At most three blocks
-are on the card at once (the one computing, the next, and one finishing).
+| | encode | decode | whole run |
+|---|---|---|---|
+| 720p, 768 px tiles: one card → shared | 7.9 → **4.9** | 18.7 → **11.7** | 41 → **31** |
+| 1080p, SeedVR2's default 1024 px tiles: one card → shared | 19.4 → **10.4** | 46.3 → **25.3** | 91 → **61** |
+| 720p, 99 frames, 768 px tiles: one card → shared | 22.9 → **14.7** | 55.7 → **34.2** | 110 → **80** |
+
+- From SeedVR2 as released to all four patches, the second card holding the blocks: 720p 44 → 31 s, 1080p 95 → 61 s,
+  99 frames 113 → 80 s.
+- With 0001, system RAM is about as good as a second card on a machine with RAM to spare; with 0002 the second card
+  is ahead again for one batch (7.4 against 8.8 s), and pinned RAM catches up on long clips.
+- One card's VAE did not get faster: cuDNN's algorithm search, larger split limits and `--compile_vae` were slower or
+  ran out of memory; other tile sizes changed little.
+
+### RTX 3060 12 GB + Radeon RX 6800 XT 16 GB, 8 GB of RAM (0001-0003)
+
+The model fits neither the 3060 nor the RAM. The RX 6800 XT sits behind the chipset (PCIe 3.0 x4), the 3060 on CPU
+lanes (PCIe 3.0 x4). VAE in 512 px tiles (1024 px decoding runs a 12 GB card out of memory at 720p).
+
+| Blocks kept in (720p, 33 frames) | upscaling | whole run |
+|---|---|---|
+| **the RX 6800 XT, 0003, pushed by it** | **19.3** | **102** |
+| the NVMe, memory-mapped (`--dit_offload_device cpu`, 0001) | 28.5 | 111 |
+| an RTX 3090 on NVIDIA's stock driver (0001, 0002) | 29.3 | 112 |
+| the RX 6800 XT, 0003, read by the 3060 | 34.0 | 119 |
+| 99 frames: RX pushed / RX read / NVMe | **57.4** / 100.5 / 83.8 | **287** / 330 / 310 |
+
+- The 3060's own computation takes about 19 s per batch: every other place for the blocks kept it waiting.
+- Pushed means the AMD card's own copy queue writes each block into the 3060 (2.98 GiB/s), which needs VRAMShare's
+  `nvidia-drm` option; without it the 3060 reads the AMD card's memory, slowly across a chipset (1.04 GiB/s).
+- The model file (16.5 GB) is mapped whole: on 8 GB of RAM and 4 GB of swap Linux refuses that by default, with any
+  offload device. `sudo sysctl vm.overcommit_memory=1` for the run (or more swap) lets it load.
+- On 99 frames the parked runs ended with about 640 MB of RAM free, 1 GB less than with the RTX 3090 holding the
+  blocks. Not explained yet.
 
 ## Use it
 
 ```bash
 cd ComfyUI/custom_nodes/seedvr2_videoupscaler
-git am /path/to/patches/numz/ComfyUI-SeedVR2_VideoUpscaler/patches/0001-*.patch
+git am /path/to/patches/numz/ComfyUI-SeedVR2_VideoUpscaler/patches/*.patch
 ```
 
-Expected: `git log -1` shows `BlockSwap: copy the next block in during the current one, and drop the copy back`, and
-SeedVR2's log shows `BlockSwap prefetch: 36 blocks, next block copied during the current one, no copy back` when it
-starts upscaling. Nothing else changes: use BlockSwap as before.
-
-Settings (environment variables):
+Expected: `git log --oneline -4` shows the four patches, and SeedVR2's log shows `BlockSwap prefetch: 36 blocks, next
+block copied during the current one, no copy back` and `Loading the DiT in the background while the VAE encodes`.
+Nothing else changes until you set one of the variables below. 0001 alone works too; 0003 needs 0001.
 
 | Setting | What it does |
 |---|---|
-| `SEEDVR2_BLOCKSWAP_PIN=1` | page-locks the blocks kept in RAM, so those copies run beside the computation too: about 6 s once, then about 1.5 s less per batch. For long videos with RAM to spare |
+| `SEEDVR2_VAE_HELPERS=cuda:1[,cuda:2]` | decoding shares its tiles with these cards (with `--vae_decode_tiled`; a card that held the blocks is fine) |
+| `SEEDVR2_VAE_ENCODE_HELPERS=cuda:0` | encoding shares its tiles with these cards (with `--vae_encode_tiled`); not the card that holds the blocks: the model loads onto it while the frames are encoded |
+| `SEEDVR2_BLOCKSWAP_PIN=1` | page-locks the blocks kept in RAM, so their copies run beside the computation: worth it for long videos with RAM to spare |
+| `SEEDVR2_BLOCKSWAP_PARK=amd` | with `--dit_offload_device cpu`: the blocks live on the first AMD card (`amd:1` the second). Needs [VRAMShare's park tool](https://github.com/Cinderella-Man/vramshare/blob/main/docs/amd.md#park-a-models-weights-on-the-amd-card) on `PYTHONPATH` |
+| `VRAMSHARE_PARK_PUSH=0` | parked blocks read by the NVIDIA card instead of pushed by the AMD card |
+| `SEEDVR2_PRELOAD_DIT=0` | the model loads at the start of the upscaling, as before |
 | `SEEDVR2_BLOCKSWAP_PREFETCH=0` | BlockSwap as it was |
 
-To undo: `git revert --no-edit HEAD` in the same folder while the patch is the last commit, or reinstall the node.
+The 3060 + RX 6800 XT run above:
+
+```bash
+sudo sysctl vm.overcommit_memory=1    # only with less RAM + swap than the model file
+SEEDVR2_BLOCKSWAP_PARK=amd PYTHONPATH=~/vramshare/tools/amd/park CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  python custom_nodes/seedvr2_videoupscaler/inference_cli.py clip.mp4 --output out.mp4 \
+  --dit_model seedvr2_ema_7b_fp16.safetensors --resolution 720 --batch_size 33 \
+  --cuda_device 0 --dit_offload_device cpu --blocks_to_swap 36 \
+  --vae_encode_tiled --vae_decode_tiled --vae_encode_tile_size 512 --vae_decode_tile_size 512
+```
+
+To undo: `git reset --hard f736211` drops the patches together with any other commit of yours in that folder;
+reinstalling the node also works.
 
 **Not tested:** ComfyUI's own interface (the command line runs the same code); SeedVR2's 3B model; GGUF models;
-`swap_io_components`; cards other than RTX 3090 and RTX 3060.
+`swap_io_components`; patch 0004 through VRAMShare's CUDA layer; cards other than RTX 3090, RTX 3060 and RX 6800 XT.

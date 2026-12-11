@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:21:42 +0100
+Subject: [PATCH 2/4] Load the DiT in the background while the VAE encodes
+
+When the DiT goes to an offload device (system RAM or another card), its weights do not compete with the VAE for the
+main card's memory, so loading them (and BlockSwap's setup) can take the time of the VAE encoding instead of starting
+the upscaling with a wait. A thread materializes the DiT on its own CUDA stream at the start of the encoding phase;
+the upscaling phase waits for it. SEEDVR2_PRELOAD_DIT=0 loads it as before.
+---
+ src/core/generation_phases.py | 52 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/src/core/generation_phases.py b/src/core/generation_phases.py
+index 3b7e6ea..aeb84bb 100644
+--- a/src/core/generation_phases.py
++++ b/src/core/generation_phases.py
+@@ -24,6 +24,7 @@ Key Features:
+ """
+ 
+ import os
++import threading
+ import torch
+ from typing import Dict, List, Optional, Tuple, Any, Callable
+ 
+@@ -168,6 +169,54 @@ def _reconstruct_and_transform_batch(
+     return transformed_video
+ 
+ 
++def _start_dit_preload(runner, ctx: Dict[str, Any], debug) -> None:
++    """Load the DiT in the background while the VAE encodes (SEEDVR2_PRELOAD_DIT=0: as before).
++
++    Only when the DiT goes somewhere else than the card that runs it (an offload device: system RAM, another card):
++    its weights then do not compete with the VAE for that card's memory, and loading them (and BlockSwap's setup)
++    takes the encoding's time instead of starting the upscaling with a wait. The work runs on its own CUDA stream.
++    """
++    if os.environ.get("SEEDVR2_PRELOAD_DIT", "1") == "0" or runner.dit is None:
++        return
++    try:
++        if next(runner.dit.parameters()).device.type != 'meta':
++            return  # already loaded (cached)
++    except StopIteration:
++        return
++    offload = getattr(runner, '_dit_offload_device', None)
++    device = ctx.get('dit_device')
++    if device is None or torch.device(device).type != 'cuda' or not offload or str(offload) == 'none':
++        return
++    if torch.device(offload) == torch.device(device):
++        return
++
++    def work():
++        try:
++            side = torch.cuda.Stream(device=torch.device(device))
++            with torch.cuda.stream(side):
++                materialize_model(runner, "dit", device, runner.config, debug)
++            side.synchronize()
++        except BaseException as e:  # raised again where the upscaling waits for it
++            ctx['_dit_preload_error'] = e
++
++    debug.log("Loading the DiT in the background while the VAE encodes", category="dit", force=True)
++    thread = threading.Thread(target=work, name="seedvr2-dit-preload", daemon=True)
++    ctx['_dit_preload'] = thread
++    thread.start()
++
++
++def _join_dit_preload(ctx: Dict[str, Any], debug) -> None:
++    thread = ctx.pop('_dit_preload', None)
++    if thread is None:
++        return
++    if thread.is_alive():
++        debug.log("Waiting for the DiT to finish loading", category="dit", force=True)
++    thread.join()
++    error = ctx.pop('_dit_preload_error', None)
++    if error is not None:
++        raise error
++
++
+ def encode_all_batches(
+     runner: 'VideoDiffusionInfer',
+     ctx: Dict[str, Any],
+@@ -226,6 +275,8 @@ def encode_all_batches(
+     # Context must be provided
+     if ctx is None:
+         raise ValueError("Generation context must be provided to encode_all_batches")
++
++    _start_dit_preload(runner, ctx, debug)
+     
+     # Validate and store inputs
+     if images is None:
+@@ -588,6 +639,7 @@ def upscale_all_batches(
+     debug.log("", category="none", force=True)
+     debug.log("━━━━━━━━ Phase 2: DiT upscaling ━━━━━━━━", category="none", force=True)
+     debug.start_timer("phase2_upscaling")
++    _join_dit_preload(ctx, debug)
+     
+     # Load text embeddings if not already loaded
+     if ctx.get('text_embeds') is None:
+-- 
+2.53.0
+

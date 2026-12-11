@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:39:16 +0100
+Subject: [PATCH 4/4] VAE: share the tiles of tiled encoding and decoding with
+ helper cards
+
+SEEDVR2_VAE_HELPERS=cuda:1[,cuda:2...] (decoding) and SEEDVR2_VAE_ENCODE_HELPERS (encoding): a copy of the VAE goes
+to each helper card for the call, and every (1 + helpers)-th tile is encoded or decoded there while the main card
+works on its own tiles. The results are blended on the main card in the usual order, so the output is the same, bit
+for bit, as with one card and the same tiles. Encoding has its own list because the DiT may be loading onto its
+offload card meanwhile. Before the helpers start, the garbage collector runs: the DiT deleted after upscaling still
+held its memory on its offload card through BlockSwap's wrapped forward methods, a reference cycle.
+
+Three RTX 3090s, 7B model: 720p with 768 px tiles, encoding 7.9 -> 4.9 s and decoding 18.7 -> 11.7 s with one helper
+each (the whole run 41 -> 31 s); 1080p with SeedVR2's default 1024 px tiles 19.4 -> 10.4 and 46.3 -> 25.3 s (91 -> 61 s);
+outputs identical.
+---
+ .../video_vae_v3/modules/attn_video_vae.py    | 103 +++++++++++++++++-
+ 1 file changed, 101 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/video_vae_v3/modules/attn_video_vae.py b/src/models/video_vae_v3/modules/attn_video_vae.py
+index 2a7d70b..72b831f 100644
+--- a/src/models/video_vae_v3/modules/attn_video_vae.py
++++ b/src/models/video_vae_v3/modules/attn_video_vae.py
+@@ -10,6 +10,7 @@
+ # This modified file is released under the same license.
+ 
+ 
++import os
+ from contextlib import nullcontext
+ from typing import Literal, Optional, Tuple, Union
+ import diffusers
+@@ -55,6 +56,69 @@ from ....optimization.memory_manager import retry_on_oom
+ 
+ logger = get_logger(__name__)  # pylint: disable=invalid-name
+ 
++
++# VAE tiles on more cards (SEEDVR2_VAE_HELPERS=cuda:1[,cuda:2...] for decoding, SEEDVR2_VAE_ENCODE_HELPERS for encoding)
++#
++# Tiled encoding and decoding work on independent spatial tiles. With helper cards named, a copy of the VAE goes to
++# each for the call, and every (1 + helpers)-th tile is encoded or decoded there while the main card works on its own
++# tiles; the results come back and are blended on the main card in the usual order, so the output is the same as with
++# one card. The copies are dropped at the end of the call. Encoding has its own list: while the VAE encodes, the DiT
++# may be loading onto its offload card, which then has no room to encode too.
++def _helper_devices(main_device, mode):
++    spec = os.environ.get("SEEDVR2_VAE_HELPERS" if mode == "decode" else "SEEDVR2_VAE_ENCODE_HELPERS", "").strip()
++    devs = [torch.device(d.strip()) for d in spec.split(",") if d.strip()] if spec else []
++    return [d for d in devs if d.type == "cuda" and d != main_device]
++
++
++def _start_helper_tiles(vae, tiles, mode, main_device):
++    """Start the helper cards' share of `tiles` (inputs on the main card, in loop order); returns {tile_id: future}."""
++    helpers = _helper_devices(main_device, mode)
++    if not helpers or len(tiles) < 2:
++        return {}, []
++    import copy
++    import gc
++    from concurrent.futures import ThreadPoolExecutor
++    # a model deleted just before (the DiT after upscaling, on its offload card) can still hold its memory: BlockSwap's
++    # wrapped forward methods point back at their blocks, a cycle only the collector frees
++    gc.collect()
++    for dev in helpers:
++        with torch.cuda.device(dev):
++            torch.cuda.empty_cache()
++    work, pools = {}, []
++    memo = {id(getattr(vae, 'debug', None)): getattr(vae, 'debug', None)}
++    # the caller's thread-local state (SeedVR2 runs the VAE under autocast when its dtype differs from the input's)
++    autocast = torch.is_autocast_enabled("cuda")
++    autocast_dtype = torch.get_autocast_dtype("cuda")
++    inference = torch.is_inference_mode_enabled()
++    grad = torch.is_grad_enabled()
++    for h, dev in enumerate(helpers):
++        replica = copy.deepcopy(vae, memo=dict(memo)).to(dev)
++        pool = ThreadPoolExecutor(1, thread_name_prefix=f"seedvr2-vae-{dev}")
++        pools.append(pool)
++
++        def run(t, replica=replica, dev=dev):
++            with torch.cuda.device(dev), torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast), \
++                    torch.inference_mode(inference), torch.set_grad_enabled(grad):
++                out = replica.slicing_decode(t) if mode == "decode" else replica.slicing_encode(t)
++                torch.cuda.current_stream(dev).synchronize()
++                return out
++
++        for i, t in enumerate(tiles):
++            if i % (len(helpers) + 1) == h + 1:
++                # the input goes over now, before the main card is busy with its own tiles (a copy issued later from
++                # the helper's thread would queue behind them on the main card's stream)
++                work[i + 1] = pool.submit(run, t.to(dev))
++    if vae.debug:
++        vae.debug.log(f"VAE {mode}: {len(work)} of {len(tiles)} tiles on {', '.join(str(d) for d in helpers)}",
++                      category="vae", force=True, indent_level=1)
++    return work, pools
++
++
++def _finish_helper_tiles(pools):
++    for pool in pools:
++        pool.shutdown(wait=True)
++
++
+ class Upsample3D(Upsample2D):
+     """A 3D upsampling layer with an optional convolution."""
+ 
+@@ -1359,6 +1423,19 @@ class VideoAutoencoderKL(diffusers.AutoencoderKL):
+             t_w = torch.linspace(0, 1, steps=latent_overlap_w, device=x.device, dtype=x.dtype)
+             ramp_cache['w'] = 0.5 - 0.5 * torch.cos(t_w * torch.pi)
+ 
++        plan = []  # the tiles in loop order, for the helper cards
++        for y_lat in range(0, H_lat_total, stride_h):
++            y_lat_end = min(y_lat + latent_tile_h, H_lat_total)
++            for x_lat in range(0, W_lat_total, stride_w):
++                x_lat_end = min(x_lat + latent_tile_w, W_lat_total)
++                if (y_lat > 0 and (y_lat_end - y_lat) <= latent_overlap_h) or \
++                   (x_lat > 0 and (x_lat_end - x_lat) <= latent_overlap_w):
++                    continue
++                plan.append(x[:, :, :, y_lat * scale_factor:min(y_lat_end * scale_factor, H),
++                              x_lat * scale_factor:min(x_lat_end * scale_factor, W)])
++        helper_work, helper_pools = _start_helper_tiles(self, plan, "encode", x.device)
++        del plan
++
+         tile_id = 0
+         for y_lat in range(0, H_lat_total, stride_h):
+             y_lat_end = min(y_lat + latent_tile_h, H_lat_total)
+@@ -1400,7 +1477,10 @@ class VideoAutoencoderKL(diffusers.AutoencoderKL):
+                         end_tile = min(tile_id + 4, num_tiles)
+                         self.debug.log(f"Encoding tiles {tile_id}-{end_tile} / {num_tiles}", category="vae", indent_level=1)
+ 
+-                encoded_tile = self.slicing_encode(tile_sample)
++                if tile_id in helper_work:
++                    encoded_tile = helper_work.pop(tile_id).result().to(x.device)
++                else:
++                    encoded_tile = self.slicing_encode(tile_sample)
+ 
+                 # Initialize output size using first encoded tile
+                 if result is None:
+@@ -1456,6 +1536,8 @@ class VideoAutoencoderKL(diffusers.AutoencoderKL):
+                 result[:, :, : encoded_tile.shape[2], y_lat : y_lat + eff_h_lat, x_lat : x_lat + eff_w_lat] += encoded_tile
+                 count[:, :, :, y_lat : y_lat + eff_h_lat, x_lat : x_lat + eff_w_lat].addcmul_(weight_h_5d, weight_w_5d)
+ 
++        _finish_helper_tiles(helper_pools)
++
+         # Move result back to inference device if needed and normalize
+         if result.device != x.device:
+             result = result.to(x.device)
+@@ -1522,6 +1604,18 @@ class VideoAutoencoderKL(diffusers.AutoencoderKL):
+             t_w = torch.linspace(0, 1, steps=overlap_w, device=z.device, dtype=z.dtype)
+             ramp_cache['w'] = 0.5 - 0.5 * torch.cos(t_w * torch.pi)
+ 
++        plan = []  # the tiles in loop order, for the helper cards
++        for y_lat in range(0, H, stride_h):
++            y_lat_end = min(y_lat + latent_tile_h, H)
++            for x_lat in range(0, W, stride_w):
++                x_lat_end = min(x_lat + latent_tile_w, W)
++                if (y_lat > 0 and (y_lat_end - y_lat) <= latent_overlap_h) or \
++                   (x_lat > 0 and (x_lat_end - x_lat) <= latent_overlap_w):
++                    continue
++                plan.append(z[:, :, :, y_lat:y_lat_end, x_lat:x_lat_end])
++        helper_work, helper_pools = _start_helper_tiles(self, plan, "decode", z.device)
++        del plan
++
+         tile_id = 0
+         for y_lat in range(0, H, stride_h):
+             y_lat_end = min(y_lat + latent_tile_h, H)
+@@ -1562,7 +1656,10 @@ class VideoAutoencoderKL(diffusers.AutoencoderKL):
+                         end_tile = min(tile_id + 4, num_tiles)
+                         self.debug.log(f"Decoding tiles {tile_id}-{end_tile} / {num_tiles}", category="vae", indent_level=1)
+ 
+-                decoded_tile = self.slicing_decode(tile_latent)
++                if tile_id in helper_work:
++                    decoded_tile = helper_work.pop(tile_id).result().to(z.device)
++                else:
++                    decoded_tile = self.slicing_decode(tile_latent)
+ 
+                 # Initialize result tensors using actual decoded shapes on first tile
+                 if result is None:
+@@ -1618,6 +1715,8 @@ class VideoAutoencoderKL(diffusers.AutoencoderKL):
+                 result[:, :, : decoded_tile.shape[2], y_out:y_out_end, x_out:x_out_end] += decoded_tile
+                 count[:, :, :, y_out:y_out_end, x_out:x_out_end].addcmul_(weight_h_5d, weight_w_5d)
+ 
++        _finish_helper_tiles(helper_pools)
++
+         # Move result back to inference device if needed and normalize
+         if result.device != z.device:
+             result = result.to(z.device)
+-- 
+2.53.0
+
