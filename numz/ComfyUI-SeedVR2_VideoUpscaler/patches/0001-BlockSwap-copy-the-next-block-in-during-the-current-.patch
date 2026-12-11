@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:46:42 +0100
+Subject: [PATCH] BlockSwap: copy the next block in during the current one, and
+ drop the copy back
+
+The weights of a swapped block do not change during inference, but BlockSwap moved each block to the main device
+before its forward pass and back to the offload device after it, both synchronously: twice the traffic, and the GPU
+idle during both copies. Now each block keeps its tensors on the offload device; a working copy is made on the main
+device on a side stream while the previous block computes, and after the forward pass it is dropped. The host stays
+at most two blocks ahead of the GPU, so at most three working copies exist at once.
+
+From the CPU the copies come from pageable memory by default (dropping the copy back is most of the gain there);
+SEEDVR2_BLOCKSWAP_PIN=1 page-locks the parked tensors where they are (cudaHostRegister) so those copies overlap too,
+for long videos. SEEDVR2_BLOCKSWAP_PREFETCH=0 restores the previous behaviour.
+
+Measured with the 7B fp16 model, all 36 blocks swapped, upscaling a 480x272 clip to 720p (33 frames per batch) on
+three RTX 3090s (PCIe 4.0 x8), DiT phase before -> after, outputs bit-identical:
+  blocks in RAM:                     16.7 -> 8.9 s; 1080p 25.5 -> 17.8 s; 99 frames 50.6 -> 26.2 s
+  blocks on a second card (CUDA P2P): 13.1 -> 10.8 s; 1080p 22.2 -> 20.0 s; 99 frames 32.4 -> 25.6 s
+---
+ src/optimization/blockswap.py | 154 +++++++++++++++++++++++++++++++---
+ 1 file changed, 144 insertions(+), 10 deletions(-)
+
+diff --git a/src/optimization/blockswap.py b/src/optimization/blockswap.py
+index 0ecbdb6..7d059b4 100644
+--- a/src/optimization/blockswap.py
++++ b/src/optimization/blockswap.py
+@@ -12,6 +12,7 @@ Key Features:
+ - I/O component offloading for maximum memory savings
+ """
+ 
++import os
+ import time
+ import types
+ import torch
+@@ -139,6 +140,116 @@ def _log_swap_timing(debug, t_start: Optional[float], component_id, component_ty
+         )
+ 
+ 
++
++# Prefetching swapped blocks (SEEDVR2_BLOCKSWAP_PREFETCH=0 restores the synchronous path)
++#
++# The weights of a swapped block never change during inference. So instead of moving a block to the main device
++# before its forward pass and back afterwards (two synchronous copies, the GPU idle meanwhile), each block keeps its
++# parked tensors on the offload device, a working copy is made on the main device on a side stream while the previous
++# block computes, and after the forward pass the working copy is simply dropped. Half the traffic, and the copies
++# overlap the computation. From the CPU the copies come from pageable memory by default: dropping the copy back is most
++# of the gain there. SEEDVR2_BLOCKSWAP_PIN=1 pins the parked tensors (registered with CUDA where they are) so the
++# copies from the CPU overlap too: a few seconds once, about a second less per batch afterwards (long videos).
++def _prefetch_enabled() -> bool:
++    return os.environ.get("SEEDVR2_BLOCKSWAP_PREFETCH", "1") != "0"
++
++
++def _pin_in_place(t: torch.Tensor, registered: list) -> bool:
++    """Page-lock a CPU tensor's memory where it is (cudaHostRegister on its storage); a copy into pinned memory if not."""
++    storage = t.untyped_storage()
++    ptr, size = storage.data_ptr(), storage.nbytes()
++    if ptr in registered:
++        return True
++    if size and int(torch.cuda.cudart().cudaHostRegister(ptr, size, 0)) == 0:
++        registered.append(ptr)
++        return True
++    t.data = t.data.pin_memory()
++    return True
++
++
++@torch._dynamo.disable
++def _prepare_block_prefetch(model: torch.nn.Module, device, offload_device, debug: 'Debug') -> None:
++    """Record each swapped block's parked parameters and buffers; pin them when they live in CPU memory."""
++    if not torch.cuda.is_available() or torch.device(device).type != "cuda":
++        return
++    swapped = [block for b, block in enumerate(model.blocks) if b <= model.blocks_to_swap]
++    count = {}
++    for block in swapped:
++        for t in list(block.parameters()) + list(block.buffers()):
++            count[id(t)] = count.get(id(t), 0) + 1
++    pin = torch.device(offload_device).type == "cpu" and os.environ.get("SEEDVR2_BLOCKSWAP_PIN", "0") == "1"
++    registered = getattr(model, '_prefetch_registered', [])
++    model._prefetch_registered = registered
++    pinned_mb, kept = 0.0, 0
++    for block in swapped:
++        parked = []
++        for t in list(block.parameters()) + list(block.buffers()):
++            if count[id(t)] > 1:  # shared between blocks: kept on the main device instead of swapped
++                if t.device != torch.device(device):
++                    t.data = t.data.to(device)
++                kept += 1
++                continue
++            if pin and t.device.type == "cpu" and not t.data.is_pinned():
++                try:
++                    _pin_in_place(t, registered)
++                    pinned_mb += t.numel() * t.element_size() / (1024 * 1024)
++                except RuntimeError as e:
++                    debug.log(f"BlockSwap prefetch: pinning failed ({e}); copies from the CPU stay synchronous",
++                              level="WARNING", category="blockswap", force=True)
++                    pin = False
++            parked.append(t)
++        block._prefetch_parked = parked
++    model._prefetch_pending = {}
++    model._prefetch_done = []
++    model._prefetch_stream = torch.cuda.Stream(device=torch.device(device))
++    debug.log(f"BlockSwap prefetch: {len(swapped)} blocks, next block copied during the current one, no copy back"
++              + (f", {pinned_mb:.0f}MB pinned" if pinned_mb else "") + (f", {kept} shared tensors kept on GPU" if kept else ""),
++              category="blockswap", force=True)
++
++
++@torch._dynamo.disable
++def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
++    """Start copying a block's parked tensors to the main device on the side stream.
++
++    Returns (event, parked, copies). The parked tensors are read now, so a block moved in between (a cached model
++    offloaded and brought back) is still copied from where it is.
++    """
++    stream = model._prefetch_stream
++    with torch.cuda.stream(stream):
++        parked, copies = [], []
++        for t in block._prefetch_parked:
++            src = t.data
++            w = torch.empty_like(src, device=model.main_device)
++            w.copy_(src, non_blocking=True)
++            parked.append(src)
++            copies.append(w)
++        event = torch.cuda.Event()
++        event.record(stream)
++    return event, parked, copies
++
++
++@torch._dynamo.disable
++def _bind_block(model: torch.nn.Module, block: torch.nn.Module, event, parked, copies) -> None:
++    """Point the block at its working copies once they are complete (the compute stream waits, not the host)."""
++    current = torch.cuda.current_stream(torch.device(model.main_device))
++    current.wait_event(event)
++    for t, w in zip(block._prefetch_parked, copies):
++        t.data = w
++        w.record_stream(current)  # the memory is not reused before the forward pass's kernels are done
++
++
++@torch._dynamo.disable
++def _release_block(model: torch.nn.Module, block: torch.nn.Module, parked) -> None:
++    """Point the block back at its parked tensors; keep the host at most two blocks ahead of the GPU."""
++    for t, src in zip(block._prefetch_parked, parked):
++        t.data = src
++    done = torch.cuda.Event()
++    done.record(torch.cuda.current_stream(torch.device(model.main_device)))
++    model._prefetch_done.append(done)
++    if len(model._prefetch_done) > 2:
++        model._prefetch_done.pop(0).synchronize()
++
++
+ def get_module_memory_mb(module: torch.nn.Module) -> float:
+     """
+     Calculate memory usage of a module in MB.
+@@ -256,6 +367,8 @@ def apply_block_swap_to_dit(
+         for b, block in enumerate(model.blocks):
+             if b <= model.blocks_to_swap:
+                 _wrap_block_forward(block, b, model, debug)
++        if _prefetch_enabled():
++            _prepare_block_prefetch(model, device, offload_device, debug)
+ 
+     # Patch RoPE modules for robust error handling
+     _patch_rope_for_blockswap(model, debug)
+@@ -498,18 +611,32 @@ def _wrap_block_forward(
+             # Use dynamo-disabled helper to get start time (avoids compilation warnings)
+             t_start = _get_swap_start_time(debug, debug.enabled if debug else False)
+ 
+-            # Only move to GPU if necessary
+-            current_device = next(self.parameters()).device
+-            target_device = torch.device(model.main_device)
+-            
+-            if current_device != target_device:
+-                self.to(model.main_device, non_blocking=False)
++            pending = getattr(model, '_prefetch_pending', None)
++            if pending is not None and getattr(self, '_prefetch_parked', None) is not None:
++                # Working copy (prefetched during the previous block, or started now), then the next block's
++                entry = pending.pop(self._block_idx, None) or _fetch_block(model, self)
++                _bind_block(model, self, *entry)
++                nxt = self._block_idx + 1
++                if nxt <= model.blocks_to_swap and nxt < len(model.blocks) and nxt not in pending:
++                    pending[nxt] = _fetch_block(model, model.blocks[nxt])
++                try:
++                    output = original_forward(*args, **kwargs)
++                finally:
++                    _release_block(model, self, entry[1])  # no copy back: the parked weights are unchanged
++                del entry
++            else:
++                # Only move to GPU if necessary
++                current_device = next(self.parameters()).device
++                target_device = torch.device(model.main_device)
+ 
+-            # Execute forward pass with OOM protection
+-            output = original_forward(*args, **kwargs)
++                if current_device != target_device:
++                    self.to(model.main_device, non_blocking=False)
+ 
+-            # Move back to offload device
+-            self.to(model.offload_device, non_blocking=False)
++                # Execute forward pass with OOM protection
++                output = original_forward(*args, **kwargs)
++
++                # Move back to offload device
++                self.to(model.offload_device, non_blocking=False)
+             
+             # Use dynamo-disabled helper to log timing (avoids compilation warnings)
+             _log_swap_timing(debug, t_start, self._block_idx, "block")
+@@ -864,9 +991,16 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
+         model = model.dit_model
+ 
+     # 1. Restore block forward methods
++    for ptr in getattr(model, '_prefetch_registered', []):
++        torch.cuda.cudart().cudaHostUnregister(ptr)
++    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered'):
++        if hasattr(model, attr):
++            delattr(model, attr)
+     if hasattr(model, 'blocks'):
+         restored_count = 0
+         for block in model.blocks:
++            if hasattr(block, '_prefetch_parked'):
++                delattr(block, '_prefetch_parked')
+             if hasattr(block, '_original_forward'):
+                 block.forward = block._original_forward
+                 delattr(block, '_original_forward')
+-- 
+2.53.0
+
