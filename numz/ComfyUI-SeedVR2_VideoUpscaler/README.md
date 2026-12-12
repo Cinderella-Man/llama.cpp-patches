@@ -26,7 +26,7 @@ NVIDIA card; patch 0003 needs an AMD card and [VRAMShare](https://github.com/Cin
 SeedVR2's 7B model (fp16, 15.6 GB) with all 36 blocks swapped, upscaling a 480x272 clip with SeedVR2's command line,
 33 frames per batch. Seconds.
 
-### Three RTX 3090s, PCIe 4.0 x8 each, 121 GB of RAM (0001, 0002, 0004)
+### Three RTX 3090s, two on PCIe 4.0 x8, one behind the chipset at x4, 121 GB of RAM (0001, 0002, 0004)
 
 The upscaling phase, the one BlockSwap works in:
 
@@ -52,6 +52,13 @@ decoding on the card that held it), each against the same tiles on one card:
   is ahead again for one batch (7.5 against 8.4 s), and pinned RAM catches up on long clips.
 - One card's VAE did not get faster: cuDNN's algorithm search, larger split limits and `--compile_vae` were slower or
   ran out of memory; other tile sizes changed little.
+- 0004 also works with [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md)
+  carrying every copy between the three cards instead of CUDA P2P: the same times (720p 41 → 31 s, 1080p 91 → 61 s)
+  and the same video, bit for bit.
+- Single images (one frame per batch) depend on where the blocks are kept, because the copies take longer than the
+  computation. Seconds per image: pinned RAM (`SEEDVR2_BLOCKSWAP_PIN=1`) 1.26, a second RTX 3090 1.90 (the same
+  through VRAMShare's CUDA layer), ordinary RAM 2.83, the RTX 3090 behind the chipset 3.15, a PCIe 4.0 NVMe 7.35
+  (behind disk encryption, which held its reads to 1.8 GB/s).
 
 ### RTX 3060 12 GB + Radeon RX 6800 XT 16 GB, 8 GB of RAM (0001-0003)
 
@@ -116,4 +123,5 @@ To undo: `git reset --hard f736211` drops the patches together with any other co
 reinstalling the node also works.
 
 **Not tested:** ComfyUI's own interface (the command line runs the same code); SeedVR2's 3B model; GGUF models;
-`swap_io_components`; patch 0004 through VRAMShare's CUDA layer; cards other than RTX 3090, RTX 3060 and RX 6800 XT.
+`swap_io_components`; patch 0004 through VRAMShare's CUDA layer on NVIDIA's stock driver (tested with the layer forced
+on the P2P driver); cards other than RTX 3090, RTX 3060 and RX 6800 XT.
