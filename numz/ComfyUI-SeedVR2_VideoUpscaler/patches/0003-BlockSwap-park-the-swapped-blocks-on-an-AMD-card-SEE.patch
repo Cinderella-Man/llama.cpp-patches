@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 20cecf2007d0d8659ed7d47691bf36886e05785e Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:50:20 +0100
 Subject: [PATCH 3/4] BlockSwap: park the swapped blocks on an AMD card
@@ -21,7 +21,7 @@ read by the 3060; outputs bit-identical.
  1 file changed, 55 insertions(+), 11 deletions(-)
 
 diff --git a/src/optimization/blockswap.py b/src/optimization/blockswap.py
-index 89370a4..3e9e055 100644
+index 613a912..262c593 100644
 --- a/src/optimization/blockswap.py
 +++ b/src/optimization/blockswap.py
 @@ -153,7 +153,18 @@ def _log_swap_timing(debug, t_start: Optional[float], component_id, component_ty
@@ -97,7 +97,7 @@ index 89370a4..3e9e055 100644
                category="blockswap", force=True)
  
  
-@@ -266,6 +298,7 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
+@@ -286,6 +318,7 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
      """
      stream = model._prefetch_stream
      parked = [t.data for t in block._prefetch_parked]
@@ -105,9 +105,9 @@ index 89370a4..3e9e055 100644
  
      nxt = getattr(block, '_block_idx', -1) + 1
      ahead = model.blocks[nxt]._prefetch_parked if 0 < nxt < len(model.blocks) and \
-@@ -273,14 +306,17 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
- 
+@@ -294,14 +327,17 @@ def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
      def work():
+         _holder_streams(model, parked)
          with torch.cuda.stream(stream):
 -            copies = []
 -            for src in parked:
@@ -128,13 +128,13 @@ index 89370a4..3e9e055 100644
          _readahead([t.data for t in ahead])  # the block after: its pages on their way while this one computes
          return copies
  
-@@ -1058,9 +1094,17 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
+@@ -1079,9 +1115,17 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
          torch.cuda.cudart().cudaHostUnregister(ptr)
      pool = getattr(model, '_prefetch_pool', None)
      if pool is not None:
 -        pool.shutdown(wait=True)
 -    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered', '_prefetch_pool',
--                 '_prefetch_ring'):
+-                 '_prefetch_ring', '_prefetch_holder_streams'):
 +        pool.shutdown(wait=True)  # no fetch in flight once the parking card's memory goes back
 +    park = getattr(model, '_prefetch_park', None)
 +    if park is not None and hasattr(model, 'blocks'):
@@ -145,7 +145,7 @@ index 89370a4..3e9e055 100644
 +            block.__dict__.pop('_apply', None)
 +        park.reset()
 +    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered', '_prefetch_park',
-+                 '_prefetch_pool', '_prefetch_ring'):
++                 '_prefetch_pool', '_prefetch_ring', '_prefetch_holder_streams'):
          if hasattr(model, attr):
              delattr(model, attr)
      if hasattr(model, 'blocks'):

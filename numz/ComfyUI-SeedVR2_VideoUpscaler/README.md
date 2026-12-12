@@ -56,9 +56,10 @@ decoding on the card that held it), each against the same tiles on one card:
   carrying every copy between the three cards instead of CUDA P2P: the same times (720p 41 → 31 s, 1080p 91 → 61 s)
   and the same video, bit for bit.
 - Single images (one frame per batch) depend on where the blocks are kept, because the copies take longer than the
-  computation. Seconds per image: pinned RAM (`SEEDVR2_BLOCKSWAP_PIN=1`) 1.26, a second RTX 3090 1.90 (the same
-  through VRAMShare's CUDA layer), ordinary RAM 2.83, the RTX 3090 behind the chipset 3.15, a PCIe 4.0 NVMe 7.35
-  (behind disk encryption, which held its reads to 1.8 GB/s).
+  computation. Seconds per image: pinned RAM (`SEEDVR2_BLOCKSWAP_PIN=1`) 1.26, a second RTX 3090 1.29 (the same
+  through VRAMShare's CUDA layer), the RTX 3090 behind the chipset 2.53, ordinary RAM 2.83, a PCIe 4.0 NVMe 7.35
+  (behind disk encryption, which held its reads to 1.8 GB/s). In batches of 5 frames the second card is ahead of
+  pinned RAM: 1.94 against 2.39 s per pass.
 
 ### RTX 3060 12 GB + Radeon RX 6800 XT 16 GB, 8 GB of RAM (0001-0003)
 

@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 191bd6904da8df24f07c3d6c679b45222e99f557 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:21:42 +0100
 Subject: [PATCH 2/4] Load the DiT in the background while the VAE encodes

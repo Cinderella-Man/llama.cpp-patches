@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From a9be672e751716dbc961919a440d051c3df1bb24 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:50:20 +0100
 Subject: [PATCH 1/4] BlockSwap: copy the next block in during the current one,
@@ -17,17 +17,23 @@ uploads, with the next block's pages read ahead (MADV_WILLNEED): CUDA's own page
 a PCIe 4.0 NVMe to about 0.6 GB/s. SEEDVR2_BLOCKSWAP_PIN=1 page-locks parked tensors in RAM (for long videos with RAM to
 spare); SEEDVR2_BLOCKSWAP_PREFETCH=0 restores the previous behaviour.
 
+When another card holds the blocks, the worker makes a private stream current on that card too. PyTorch runs a
+cross-device copy on the source card's current stream and makes the destination's current stream wait for it; from
+the holder's default stream the copies did not overlap the main card's computation. With the private stream they do:
+one image per batch 1.90 -> 1.29 s per pass from a second RTX 3090 (pinned RAM: 1.26), 3.15 -> 2.53 s from one behind
+the chipset, batches of 5 frames 2.45 -> 1.94 s (pinned RAM: 2.39).
+
 Measured with the 7B fp16 model, all 36 blocks swapped, upscaling a 480x272 clip to 720p (33 frames per batch) on
 three RTX 3090s (PCIe 4.0 x8), the upscaling phase before -> after, outputs bit-identical:
   blocks in RAM:                      16.7 -> 8.3 s; 1080p 25.5 -> 17.2 s; 99 frames 50.6 -> 24.4 s
   blocks on a second card (CUDA P2P): 13.1 -> 10.8 s; 1080p 22.2 -> 20.0 s; 99 frames 32.4 -> 25.5 s
 On an RTX 3060 12 GB with 8 GB of RAM the blocks stream from the NVMe (memory-mapped): 20.0 s, the card's own speed.
 ---
- src/optimization/blockswap.py | 221 ++++++++++++++++++++++++++++++++--
- 1 file changed, 211 insertions(+), 10 deletions(-)
+ src/optimization/blockswap.py | 242 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 232 insertions(+), 10 deletions(-)
 
 diff --git a/src/optimization/blockswap.py b/src/optimization/blockswap.py
-index 0ecbdb6..89370a4 100644
+index 0ecbdb6..613a912 100644
 --- a/src/optimization/blockswap.py
 +++ b/src/optimization/blockswap.py
 @@ -12,6 +12,7 @@ Key Features:
@@ -38,7 +44,7 @@ index 0ecbdb6..89370a4 100644
  import time
  import types
  import torch
-@@ -139,6 +140,179 @@ def _log_swap_timing(debug, t_start: Optional[float], component_id, component_ty
+@@ -139,6 +140,200 @@ def _log_swap_timing(debug, t_start: Optional[float], component_id, component_ty
          )
  
  
@@ -159,6 +165,26 @@ index 0ecbdb6..89370a4 100644
 +        done.record(stream)
 +        off += m
 +
++
++def _holder_streams(model: torch.nn.Module, parked) -> None:
++    """When another card holds the blocks, make a private stream current on it in this (worker) thread.
++
++    PyTorch runs a cross-device copy_ on the source card's current stream and makes the destination's current stream
++    wait for it. From the holder's default stream the copies did not overlap the main card's computation (copies and
++    computation took 2.4 s together against 1.2 s each, two RTX 3090s); from a private stream on each card they do,
++    as copies from pinned RAM do."""
++    main = torch.device(model.main_device)
++    streams = getattr(model, '_prefetch_holder_streams', None)
++    if streams is None:
++        streams = model._prefetch_holder_streams = {}
++    for t in parked:
++        if t.device.type == "cuda" and t.device != main and t.device not in streams:
++            streams[t.device] = torch.cuda.Stream(device=t.device)
++    for s in streams.values():
++        torch.cuda.set_stream(s)
++    torch.cuda.set_device(main)
++
++
 +@torch._dynamo.disable
 +def _fetch_block(model: torch.nn.Module, block: torch.nn.Module):
 +    """Start copying a block's parked tensors to the main device: on the side stream, from the worker thread.
@@ -174,6 +200,7 @@ index 0ecbdb6..89370a4 100644
 +        getattr(model.blocks[nxt], '_prefetch_parked', None) is not None else []
 +
 +    def work():
++        _holder_streams(model, parked)
 +        with torch.cuda.stream(stream):
 +            copies = []
 +            for src in parked:
@@ -218,7 +245,7 @@ index 0ecbdb6..89370a4 100644
  def get_module_memory_mb(module: torch.nn.Module) -> float:
      """
      Calculate memory usage of a module in MB.
-@@ -256,6 +430,8 @@ def apply_block_swap_to_dit(
+@@ -256,6 +451,8 @@ def apply_block_swap_to_dit(
          for b, block in enumerate(model.blocks):
              if b <= model.blocks_to_swap:
                  _wrap_block_forward(block, b, model, debug)
@@ -227,7 +254,7 @@ index 0ecbdb6..89370a4 100644
  
      # Patch RoPE modules for robust error handling
      _patch_rope_for_blockswap(model, debug)
-@@ -498,18 +674,32 @@ def _wrap_block_forward(
+@@ -498,18 +695,32 @@ def _wrap_block_forward(
              # Use dynamo-disabled helper to get start time (avoids compilation warnings)
              t_start = _get_swap_start_time(debug, debug.enabled if debug else False)
  
@@ -259,18 +286,18 @@ index 0ecbdb6..89370a4 100644
 -            output = original_forward(*args, **kwargs)
 +                if current_device != target_device:
 +                    self.to(model.main_device, non_blocking=False)
-+
-+                # Execute forward pass with OOM protection
-+                output = original_forward(*args, **kwargs)
  
 -            # Move back to offload device
 -            self.to(model.offload_device, non_blocking=False)
++                # Execute forward pass with OOM protection
++                output = original_forward(*args, **kwargs)
++
 +                # Move back to offload device
 +                self.to(model.offload_device, non_blocking=False)
              
              # Use dynamo-disabled helper to log timing (avoids compilation warnings)
              _log_swap_timing(debug, t_start, self._block_idx, "block")
-@@ -864,9 +1054,20 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
+@@ -864,9 +1075,20 @@ def cleanup_blockswap(runner, keep_state_for_cache=False):
          model = model.dit_model
  
      # 1. Restore block forward methods
@@ -280,7 +307,7 @@ index 0ecbdb6..89370a4 100644
 +    if pool is not None:
 +        pool.shutdown(wait=True)
 +    for attr in ('_prefetch_pending', '_prefetch_done', '_prefetch_stream', '_prefetch_registered', '_prefetch_pool',
-+                 '_prefetch_ring'):
++                 '_prefetch_ring', '_prefetch_holder_streams'):
 +        if hasattr(model, attr):
 +            delattr(model, attr)
      if hasattr(model, 'blocks'):
