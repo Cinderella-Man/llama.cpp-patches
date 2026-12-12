@@ -1,0 +1,394 @@
+From b290f863b512231ee39f0c07a907554a42d38261 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:52:09 +0100
+Subject: [PATCH] Block swap: keep the swapped blocks on another graphics card
+ (--block_swap_holder)
+
+With --block_swap_h2d_only (frozen-base training: LoRA, LoHa, LoKr) the master copies of the streamed blocks can live
+on another card instead of in main RAM:
+
+- --block_swap_holder cuda:N: another NVIDIA card. Each block is copied card to card on private streams of both cards.
+  PyTorch runs a cross-device copy on the source card's current stream and makes the destination card's current
+  stream wait for it, so from the default streams the copies and the training card's work take turns; with a private
+  stream current on each card they overlap, as pinned host copies do. Fast with CUDA P2P; between cards CUDA will not
+  pair, through VRAMShare's CUDA layer.
+- --block_swap_holder amd[:N]: a spare AMD card, through VRAMShare's park tool (its tools/amd/park folder on
+  PYTHONPATH, amdgpu_nv_peer loaded). The AMD card writes each block into the training card (needs VRAMShare's
+  nvidia-drm option); VRAMSHARE_PARK_PUSH=0 makes the training card read it instead.
+- --block_swap_holder_ram_blocks K: K of the streamed blocks stay in pinned RAM and are copied at the same time as the
+  holder's, for a holder on a slower link than RAM.
+
+With a holder set, the loader maps the model file instead of reading it into RAM, so a model larger than the RAM loads:
+each streamed block goes from the file to the holder, the rest to the training card.
+
+Measured with a Wan 2.1 T2V 14B fp8 LoRA (dim 32, 480x272 images, gradient checkpointing), seconds per step:
+  RTX 3090 (PCIe 4.0 x8), 20 of 40 blocks streamed:
+    blocks in RAM, as released: 4.65 (14.7 GB of RAM); --block_swap_h2d_only + pinned: 1.50 (19.8 GB of RAM)
+    a second RTX 3090 holding them: 1.50 (4.0 GB of RAM), also under an 8 GB RAM limit where the RAM modes
+    cannot load the model; through VRAMShare's CUDA layer: 1.50
+    an RTX 3090 behind the chipset holding them: 2.15; with 12 of the 20 in pinned RAM: 1.50
+  RTX 3060 12 GB in a machine with 8 GB of RAM, 22 of 40 blocks streamed:
+    a Radeon RX 6800 XT (behind the chipset) holding them: 4.65; the RAM modes cannot load the model
+The loss after 30 steps is the same with every holder on the same card.
+---
+ .../modules/custom_offloading_utils.py        | 200 +++++++++++++++++-
+ src/musubi_tuner/training/parser_common.py    |  21 ++
+ src/musubi_tuner/training/trainer_base.py     |   5 +
+ src/musubi_tuner/utils/safetensors_utils.py   |  15 ++
+ 4 files changed, 235 insertions(+), 6 deletions(-)
+
+diff --git a/src/musubi_tuner/modules/custom_offloading_utils.py b/src/musubi_tuner/modules/custom_offloading_utils.py
+index 72a1023..d9cf824 100644
+--- a/src/musubi_tuner/modules/custom_offloading_utils.py
++++ b/src/musubi_tuner/modules/custom_offloading_utils.py
+@@ -123,6 +123,8 @@ class BlockSwapConfig:
+     use_pinned_memory: bool = False
+     h2d_only: bool = False  # frozen-base (LoRA / LoHa / LoKr) only: H2D-only streaming, no device->host copy
+     ring_size: int = 2  # (h2d_only) number of GPU ring buffers for streamed blocks; 2 = double buffering
++    holder: Optional[str] = None  # (h2d_only) device that keeps the streamed masters instead of main RAM, e.g. "cuda:1"
++    holder_ram_blocks: int = 0  # (holder) streamed blocks kept in pinned main RAM instead, copied alongside the holder's
+     debug: bool = False
+ 
+     @classmethod
+@@ -149,12 +151,23 @@ class BlockSwapConfig:
+         if ring_size < 1:
+             raise ValueError("--block_swap_ring_size must be >= 1")
+ 
++        holder = getattr(args, "block_swap_holder", None)
++        if holder is not None:
++            if not h2d_only:
++                raise ValueError("--block_swap_holder requires --block_swap_h2d_only (the holder keeps read-only masters)")
++            if holder.split(":")[0] == "amd":
++                pass  # a spare AMD card through VRAMShare's park tool
++            elif not holder.startswith("cuda") or torch.device(holder) == torch.device(device):
++                raise ValueError(f"--block_swap_holder must be another CUDA device than the training device {device}, or amd: {holder}")
++
+         return cls(
+             device=device,
+             supports_backward=supports_backward,
+             use_pinned_memory=getattr(args, "use_pinned_memory_for_block_swap", False),
+             h2d_only=h2d_only,
+             ring_size=ring_size,
++            holder=holder,
++            holder_ram_blocks=getattr(args, "block_swap_holder_ram_blocks", 0) or 0,
+         )
+ 
+ 
+@@ -176,6 +189,8 @@ def create_offloader(block_type: str, blocks: list[nn.Module], num_blocks: int,
+             ring_size=config.ring_size,
+             use_pinned_memory=config.use_pinned_memory,
+             debug=config.debug,
++            holder=config.holder,
++            holder_ram_blocks=config.holder_ram_blocks,
+         )
+     return ModelOffloader(
+         block_type,
+@@ -654,6 +669,139 @@ class _DirectCopier:
+         self._xfer.clear()
+ 
+ 
++class _PeerCopier:
++    """
++    Transfer engine for ``LoRAStreamOffloader`` when the masters live on another CUDA device (``--block_swap_holder``):
++    one card-to-card copy per block on private streams of *both* cards.
++
++    PyTorch runs a cross-device ``copy_`` on the source card's current stream and makes the destination card's current
++    stream wait for it. With the default streams current, compute queued after the copy on the training card waits for
++    every copy, and copies and compute serialize. Making a private stream current on each card keeps that barrier
++    between the two copy streams, so the copies overlap the training card's compute as pinned host copies do.
++    """
++
++    def __init__(self, device: torch.device, holder: torch.device, debug: bool = False):
++        self.device = device
++        self.holder = holder
++        self.debug = debug
++        self.copy_stream = torch.cuda.Stream(device=device)
++        self.holder_stream = torch.cuda.Stream(device=holder)
++        self._events = {}
++        self._xfer = {}
++
++    def submit(self, key, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event=None):
++        ev_a = ev_b = None
++        with torch.cuda.stream(self.holder_stream), torch.cuda.stream(self.copy_stream):
++            if gate_event is not None:
++                self.copy_stream.wait_event(gate_event)  # do not overwrite a buffer still used by compute
++            if self.debug:
++                ev_a = torch.cuda.Event(enable_timing=True)
++                ev_b = torch.cuda.Event(enable_timing=True)
++                ev_a.record(self.copy_stream)
++            dst_flat.copy_(src_flat, non_blocking=True)  # card to card; copy_stream waits for its end
++            if self.debug:
++                ev_b.record(self.copy_stream)
++                self._xfer[key] = (ev_a, ev_b)
++        self._events[key] = self.copy_stream.record_event()
++
++    def wait(self, key):
++        return self._events.get(key)
++
++    def pop_xfer_timing(self, key):
++        return self._xfer.pop(key, None)
++
++    def sync(self):
++        self.copy_stream.synchronize()
++        self.holder_stream.synchronize()
++
++    def reset(self):
++        self._events.clear()
++        self._xfer.clear()
++
++
++class _ParkCopier:
++    """
++    Transfer engine for ``LoRAStreamOffloader`` when the masters are parked on a spare AMD card through VRAMShare's park
++    tool (``--block_swap_holder amd``). Push mode: the AMD card writes each block into the training card (``fetch``,
++    which blocks while the AMD card copies, so it runs on a worker thread like ``_StagedCopier``); read mode: the
++    training card's copy engine reads the parked block (``copy_``).
++    """
++
++    def __init__(self, device: torch.device, park):
++        self.device = device
++        self.park = park
++        self.copy_stream = torch.cuda.Stream(device=device)
++        self._pool = ThreadPoolExecutor(max_workers=1) if park.push else None
++        self._events = {}
++        self._futures = {}
++
++    def _fetch(self, dst_flat, src_flat, gate_event):
++        with torch.cuda.device(self.device):
++            if gate_event is not None:
++                self.copy_stream.wait_event(gate_event)  # do not overwrite a buffer still used by compute
++            self.park.fetch([dst_flat], [src_flat], self.copy_stream)
++            return self.copy_stream.record_event()
++
++    def submit(self, key, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event=None):
++        if self._pool is not None:
++            self._futures[key] = self._pool.submit(self._fetch, dst_flat, src_flat, gate_event)
++            return
++        if gate_event is not None:
++            self.copy_stream.wait_event(gate_event)
++        self.park.copy_(dst_flat, src_flat, self.copy_stream)
++        self._events[key] = self.copy_stream.record_event()
++
++    def wait(self, key):
++        if self._pool is not None:
++            fut = self._futures.get(key)
++            return None if fut is None else fut.result()
++        return self._events.get(key)
++
++    def pop_xfer_timing(self, key):
++        return None
++
++    def sync(self):
++        for fut in list(self._futures.values()):
++            fut.result()
++        self.copy_stream.synchronize()
++
++    def reset(self):
++        self.sync()
++        self._events.clear()
++        self._futures.clear()
++
++    def __del__(self):
++        pool = getattr(self, "_pool", None)
++        if pool is not None:
++            pool.shutdown(wait=False)
++
++
++class _SplitCopier:
++    """Routes each block's copy to the copier that holds its master (``--block_swap_holder_ram_blocks``: some masters in
++    pinned RAM, the rest on the holder card); each copier has its own streams, so copies from both sources run at once."""
++
++    def __init__(self, copiers: dict, route: dict):
++        self.copiers = copiers  # name -> copier
++        self.route = route  # block_idx -> name
++
++    def submit(self, key, dst_flat, src_flat, gate_event=None):
++        self.copiers[self.route[key]].submit(key, dst_flat, src_flat, gate_event)
++
++    def wait(self, key):
++        return self.copiers[self.route[key]].wait(key)
++
++    def pop_xfer_timing(self, key):
++        return self.copiers[self.route[key]].pop_xfer_timing(key)
++
++    def sync(self):
++        for c in self.copiers.values():
++            c.sync()
++
++    def reset(self):
++        for c in self.copiers.values():
++            c.reset()
++
++
+ class _StagedCopier:
+     """
+     Transfer engine for ``LoRAStreamOffloader`` when the masters are kept in *pageable* host memory: each
+@@ -808,8 +956,25 @@ class LoRAStreamOffloader:
+         use_pinned_memory: bool = True,
+         debug: bool = False,
+         swap_tensor_selector=None,
++        holder: Optional[str] = None,
++        holder_ram_blocks: int = 0,
+     ):
+         self.block_type = block_type
++        self.park = None
++        if holder is not None and holder.split(":")[0] == "amd":
++            # masters on a spare AMD card: VRAMShare's park tool maps its memory into the training card (CUDA tensors)
++            from vramshare_park import Park
++
++            self.park = Park(device, int(holder.split(":")[1]) if ":" in holder else None)
++            import os as _os
++
++            if _os.environ.get("VRAMSHARE_PARK_PUSH", "1") != "0":
++                try:
++                    self.park.enable_push()  # the AMD card writes each block into the training card (faster across a chipset)
++                except RuntimeError as e:
++                    print(f"LoRAStreamOffloader: the training card reads the parked blocks ({e})")
++            holder = None
++        self.holder = torch.device(holder) if holder is not None else None
+         self._blocks = blocks
+         self.num_blocks = num_blocks  # N
+         self.blocks_to_swap = blocks_to_swap  # requested S
+@@ -848,10 +1013,23 @@ class LoRAStreamOffloader:
+         # ---- transfer engine: owns the copy stream and all H2D primitives ----
+         # pinned masters -> direct async H2D; pageable masters -> stage through a worker thread + pinned pool
+         # (low "shared GPU memory" footprint, e.g. on Windows). Both expose the same submit/wait interface.
+-        if use_pinned_memory:
++        # with a holder, some masters may stay in pinned RAM (copied at the same time as the holder's): evenly spread
++        has_holder = self.park is not None or self.holder is not None
++        k = min(max(holder_ram_blocks, 0), self.S) if has_holder else 0
++        self.ram_blocks = {stream_idx[int((i + 0.5) * self.S / k)] for i in range(k)} if k else set()
++        if self.park is not None:
++            self.copier = _ParkCopier(device, self.park)  # masters on a spare AMD card
++        elif self.holder is not None:
++            self.copier = _PeerCopier(device, self.holder, debug=self.debug)  # masters on another card
++        elif use_pinned_memory:
+             self.copier = _DirectCopier(device, debug=self.debug)
+         else:
+             self.copier = _StagedCopier(device, num_staging=self.B, debug=self.debug)
++        if self.ram_blocks:
++            self.copier = _SplitCopier(
++                {"holder": self.copier, "ram": _DirectCopier(device, debug=self.debug)},
++                {b: ("ram" if b in self.ram_blocks else "holder") for b in stream_idx},
++            )
+ 
+         # ---- runtime state (GPU buffers allocated lazily in prepare_block_devices_before_forward) ----
+         self.cpu_master = {}  # block_idx -> [CPU (pinned) Parameter / buffer tensor per swap tensor] (views into cpu_flat)
+@@ -876,8 +1054,11 @@ class LoRAStreamOffloader:
+ 
+         print(
+             f"LoRAStreamOffloader[{block_type}]: H2D-only block swap. "
+-            f"{self.S} streaming / {num_blocks} blocks, ring={self.B}, pinned={use_pinned_memory}. "
+-            f"streaming indices: {stream_idx}"
++            f"{self.S} streaming / {num_blocks} blocks, ring={self.B}, "
++            + (f"masters on {self.park.card}{', pushed by it' if self.park.push else ''}. " if self.park is not None
++               else f"masters on {self.holder}. " if self.holder is not None else f"pinned={use_pinned_memory}. ")
++            + (f"{len(self.ram_blocks)} of them in pinned RAM instead. " if self.ram_blocks else "")
++            + f"streaming indices: {stream_idx}"
+         )
+ 
+     # ------------------------------------------------------------------ helpers
+@@ -996,9 +1177,16 @@ class LoRAStreamOffloader:
+             tensors = [getattr(m, name).data for m, name, _ in jobs]
+             if self._layout is None:
+                 self._layout = self._compute_layout(tensors)  # first streaming block defines the shared layout
+-            flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device)
+-            if self.use_pinned_memory:
+-                flat = flat.pin_memory(device=self.device)
++            if i in self.ram_blocks:  # this streamed block stays in pinned RAM (--block_swap_holder_ram_blocks)
++                flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device).pin_memory(device=self.device)
++            elif self.park is not None:  # master on the AMD card, a CUDA tensor of the training card
++                flat = self.park.empty_like(torch.empty(self._layout[1], dtype=torch.uint8, device="meta"))
++            elif self.holder is not None:
++                flat = torch.empty(self._layout[1], dtype=torch.uint8, device=self.holder)  # master on the holder card
++            else:
++                flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device)
++                if self.use_pinned_memory:
++                    flat = flat.pin_memory(device=self.device)
+             views = self._flat_views(flat, tensors, self._layout)
+             master = []
+ 
+diff --git a/src/musubi_tuner/training/parser_common.py b/src/musubi_tuner/training/parser_common.py
+index 4f90922..b270ad5 100644
+--- a/src/musubi_tuner/training/parser_common.py
++++ b/src/musubi_tuner/training/parser_common.py
+@@ -414,6 +414,27 @@ def _add_memory_args(parser: argparse.ArgumentParser) -> None:
+         " keep a CPU master copy of streamed weights and only copy Host->Device, never back. Removes the D2H transfer."
+         " / (実験的、ベース凍結＝LoRA学習専用) H2DのみのブロックスワップでD2H転送を行わない。",
+     )
++    parser.add_argument(
++        "--block_swap_holder",
++        type=str,
++        default=None,
++        help="(used with --block_swap_h2d_only) keep the streamed blocks in another graphics card's memory instead of"
++        " main RAM, e.g. cuda:1. The blocks are copied card to card (fast with CUDA P2P, or between cards CUDA will not"
++        " pair through VRAMShare's CUDA layer), or amd (amd:N for the N-th AMD card) for a spare AMD card through"
++        " VRAMShare's park tool (its tools/amd/park folder on PYTHONPATH, amdgpu_nv_peer loaded; the AMD card writes each"
++        " block into the training card, VRAMSHARE_PARK_PUSH=0 reads instead). Saves main RAM: the masters live on the"
++        " holder card."
++        " / (--block_swap_h2d_only用) ストリーミングするブロックをメインRAMではなく別のGPUのメモリに保持する（例: cuda:1）。",
++    )
++    parser.add_argument(
++        "--block_swap_holder_ram_blocks",
++        type=int,
++        default=0,
++        help="(used with --block_swap_holder) keep this many of the streamed blocks in pinned main RAM and the rest on the"
++        " holder card; both are copied at the same time (use --block_swap_ring_size 3 or more so they overlap)."
++        " Helps when the holder sits on a slower link than RAM, e.g. behind the chipset."
++        " / (--block_swap_holder用) ストリーミングするブロックのうちこの数をピン留めメインRAMに置き、残りをホルダーGPUに置く。",
++    )
+     parser.add_argument(
+         "--block_swap_ring_size",
+         type=int,
+diff --git a/src/musubi_tuner/training/trainer_base.py b/src/musubi_tuner/training/trainer_base.py
+index c6a8e89..d261c3d 100644
+--- a/src/musubi_tuner/training/trainer_base.py
++++ b/src/musubi_tuner/training/trainer_base.py
+@@ -1645,6 +1645,11 @@ class NetworkTrainer:
+         blocks_to_swap = args.blocks_to_swap if args.blocks_to_swap else 0
+         self.blocks_to_swap = blocks_to_swap
+         loading_device = "cpu" if blocks_to_swap > 0 else accelerator.device
++        if blocks_to_swap > 0 and getattr(args, "block_swap_holder", None):
++            # the streamed blocks go to a holder card: map the model file instead of reading it into RAM
++            from musubi_tuner.utils import safetensors_utils
++
++            safetensors_utils.CPU_MEMMAP = True
+ 
+         logger.info(f"Loading DiT model from {args.dit}")
+         if args.sdpa:
+diff --git a/src/musubi_tuner/utils/safetensors_utils.py b/src/musubi_tuner/utils/safetensors_utils.py
+index b509399..8593d0b 100644
+--- a/src/musubi_tuner/utils/safetensors_utils.py
++++ b/src/musubi_tuner/utils/safetensors_utils.py
+@@ -83,6 +83,12 @@ def mem_eff_save_file(tensors: Dict[str, torch.Tensor], filename: str, metadata:
+                 v.contiguous().view(torch.uint8).numpy().tofile(f)
+ 
+ 
++# Set by the trainer when a block-swap holder card keeps the streamed blocks (--block_swap_holder): large tensors loaded
++# to the CPU are then mapped from the file instead of read into RAM, so a model larger than the RAM loads; the offloader
++# copies each streamed block from the mapping to the holder card and the rest to the training card.
++CPU_MEMMAP = False
++
++
+ class MemoryEfficientSafeOpen:
+     """Memory-efficient reader for safetensors files.
+ 
+@@ -198,6 +204,15 @@ class MemoryEfficientSafeOpen:
+             del cpu_tensor
+             return gpu_tensor
+ 
++        if CPU_MEMMAP and not self.disable_numpy_memmap and num_bytes > 10 * 1024 * 1024 and (device is None or device.type == "cpu"):
++            # file-backed (copy-on-write) CPU tensor: its pages stay reclaimable page cache, not RAM of this process
++            mm = np.memmap(self.filename, mode="c", dtype=np.uint8, offset=tensor_offset, shape=(num_bytes,))
++            byte_tensor = torch.from_numpy(mm)
++            del mm
++            cpu_tensor = self._deserialize_tensor(byte_tensor, metadata)
++            del byte_tensor
++            return cpu_tensor if cpu_tensor.dtype == target_dtype else cpu_tensor.to(dtype=target_dtype)
++
+         # Standard file reading strategy for smaller tensors or CPU target
+         # seek to the specified position
+         self.file.seek(tensor_offset)
+-- 
+2.53.0
+
