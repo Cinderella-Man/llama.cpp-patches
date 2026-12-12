@@ -378,10 +378,10 @@ index 14e8139ba..1e1d2a130 100644
      bool bf16;
      bool pipeline_robustness;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 680b0d042..824be8a4b 100644
+index 513f92f4b..4ab405cae 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5126,6 +5126,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5153,6 +5153,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                  device->memory_priority = true;
              } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                  device->external_memory_host = true;
@@ -392,7 +392,7 @@ index 680b0d042..824be8a4b 100644
  #if defined(VK_EXT_shader_64bit_indexing)
              } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                  device->shader_64b_indexing = true;
-@@ -5508,6 +5512,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5535,6 +5539,12 @@ vk_device ggml_vk_get_device(size_t idx) {
          if (device->external_memory_host) {
              device_extensions.push_back("VK_EXT_external_memory_host");
          }
@@ -405,7 +405,7 @@ index 680b0d042..824be8a4b 100644
  
  #if defined(VK_EXT_shader_64bit_indexing)
          VkPhysicalDeviceShader64BitIndexingFeaturesEXT shader_64bit_indexing_features {};
-@@ -18698,6 +18708,17 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
+@@ -18736,6 +18746,17 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
      return ret;
  }
  

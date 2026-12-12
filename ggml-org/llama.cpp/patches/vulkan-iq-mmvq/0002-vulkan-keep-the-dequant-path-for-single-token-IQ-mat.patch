@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 12:52:45 +0100
-Subject: [PATCH] vulkan: keep the dequant path for single-token IQ mat-vec on
- AMD
+Subject: [PATCH 2/2] vulkan: keep the dequant path for single-token IQ mat-vec
+ on AMD
 
 On an RX 6800 XT (RDNA2, RADV) the new IQ MMVQ shaders made Qwen3.8-27B
 UD-IQ3_XXS generate slower (33.5 -> 30.5 t/s): the matrices with few rows
@@ -15,10 +15,10 @@ Assisted-by: Claude Opus 5.5
  1 file changed, 8 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 680b0d042..413e71520 100644
+index 40b2a4e9a..513f92f4b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -8010,6 +8010,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+@@ -8037,6 +8037,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
          switch (src0_type) {
          case GGML_TYPE_Q8_0:
              return device->architecture == vk_device_architecture::AMD_GCN;

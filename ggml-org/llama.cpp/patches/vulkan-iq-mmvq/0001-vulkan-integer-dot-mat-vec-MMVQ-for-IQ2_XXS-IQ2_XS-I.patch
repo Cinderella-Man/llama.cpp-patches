@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 21:54:22 +0100
-Subject: [PATCH] vulkan: integer dot mat-vec (MMVQ) for IQ2_XXS, IQ2_XS,
+Subject: [PATCH 1/2] vulkan: integer dot mat-vec (MMVQ) for IQ2_XXS, IQ2_XS,
  IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL
 
 These types had no integer dot product mat-vec shader, so token generation used the
@@ -24,10 +24,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 159 insertions(+), 6 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 14960fd16..680b0d042 100644
+index 17d3bd544..40b2a4e9a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -3725,7 +3725,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3750,7 +3750,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                      {GGML_TYPE_Q6_K,   "mul_mat_vec_q6_k_q8_1_f32",   arr_dmmv_q6_k_q8_1_f32_len[reduc],   arr_dmmv_q6_k_q8_1_f32_data[reduc],   rm_kq_int},
                      {GGML_TYPE_IQ1_S,  "mul_mat_vec_iq1_s_q8_1_f32",  arr_dmmv_iq1_s_q8_1_f32_len[reduc],  arr_dmmv_iq1_s_q8_1_f32_data[reduc],  rm_iq_int(i)},
                      {GGML_TYPE_IQ1_M,  "mul_mat_vec_iq1_m_q8_1_f32",  arr_dmmv_iq1_m_q8_1_f32_len[reduc],  arr_dmmv_iq1_m_q8_1_f32_data[reduc],  rm_iq_int(i)},
@@ -41,7 +41,7 @@ index 14960fd16..680b0d042 100644
                  };
  
                  const bool use_four_rows = is_rdna3_or_4 && i >= 4;
-@@ -3797,7 +3803,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3822,7 +3828,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
  
              ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_S], "mul_mat_vec_id_iq1_s_q8_1_f32", arr_dmmv_id_iq1_s_q8_1_f32_len[reduc], arr_dmmv_id_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
              ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m_q8_1_f32", arr_dmmv_id_iq1_m_q8_1_f32_len[reduc], arr_dmmv_id_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
@@ -55,7 +55,7 @@ index 14960fd16..680b0d042 100644
          }
  #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
      }
-@@ -6710,7 +6722,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+@@ -6737,7 +6749,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
              case GGML_TYPE_Q6_K:
              case GGML_TYPE_IQ1_S:
              case GGML_TYPE_IQ1_M:
@@ -69,7 +69,7 @@ index 14960fd16..680b0d042 100644
                  break;
              default:
                  return nullptr;
-@@ -6799,7 +6817,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+@@ -6826,7 +6844,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
              case GGML_TYPE_Q6_K:
              case GGML_TYPE_IQ1_S:
              case GGML_TYPE_IQ1_M:
@@ -262,7 +262,7 @@ index c9013c81e..1e4ec15cc 100644
  // load+dot without an indexed a_tile array.
  FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index f1d28dc03..3ea30fefd 100644
+index 991974174..71c9d591b 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 @@ -243,6 +243,13 @@ bool is_k_quant(const std::string& type_name) {
@@ -288,7 +288,7 @@ index f1d28dc03..3ea30fefd 100644
              string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
              string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
              string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
-@@ -1397,7 +1404,7 @@ void write_output_files() {
+@@ -1404,7 +1411,7 @@ void write_output_files() {
  
      for (const std::string& btype : btypes) {
      for (const auto& tname : type_names) {

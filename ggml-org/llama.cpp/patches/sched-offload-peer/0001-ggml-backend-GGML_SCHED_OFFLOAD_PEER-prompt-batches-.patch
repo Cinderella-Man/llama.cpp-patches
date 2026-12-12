@@ -65,7 +65,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 166 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 815e64574..0d401ef43 100644
+index 560dc94d6..1f0507c16 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1260,6 +1260,13 @@ struct ggml_backend_sched {
@@ -82,7 +82,7 @@ index 815e64574..0d401ef43 100644
  
      int debug;
  
-@@ -1431,7 +1438,17 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+@@ -1433,7 +1440,17 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
              if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                  int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                  // check if a backend with higher prio wants to offload the op
@@ -101,7 +101,7 @@ index 815e64574..0d401ef43 100644
                      for (int b = 0; b < src_backend_id; b++) {
                          if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                              SET_CAUSE(tensor, "1.off");
-@@ -1529,6 +1546,20 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
+@@ -1531,6 +1548,20 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
      }
  }
  
@@ -122,7 +122,7 @@ index 815e64574..0d401ef43 100644
  // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
  void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
      // reset splits
-@@ -1551,6 +1582,46 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1553,6 +1584,46 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
  
      graph->uid = ggml_graph_next_uid();
  
@@ -169,7 +169,7 @@ index 815e64574..0d401ef43 100644
      // pass 1: assign backends to ops with pre-allocated inputs
      for (int i = 0; i < graph->n_leafs; i++) {
          struct ggml_tensor * leaf = graph->leafs[i];
-@@ -1606,7 +1677,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1608,7 +1679,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                  if (*node_backend_id == sched->n_backends - 1) {
                      // skip cpu (lowest prio backend)
                      cur_backend_id = -1;
@@ -178,7 +178,7 @@ index 815e64574..0d401ef43 100644
                      cur_backend_id = *node_backend_id;
                  }
              } else if (cur_backend_id != -1) {
-@@ -1627,7 +1698,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1629,7 +1700,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                  if (*node_backend_id == sched->n_backends - 1) {
                      // skip cpu (lowest prio backend)
                      cur_backend_id = -1;
@@ -187,7 +187,7 @@ index 815e64574..0d401ef43 100644
                      cur_backend_id = *node_backend_id;
                  }
              } else if (cur_backend_id != -1) {
-@@ -2223,6 +2294,59 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2225,6 +2296,59 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      return true;
  }
  
@@ -247,7 +247,7 @@ index 815e64574..0d401ef43 100644
  // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
  static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
      const int split_backend_id = split->backend_id;
-@@ -2261,6 +2385,21 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2263,6 +2387,21 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          return false;
      }
  
@@ -269,7 +269,7 @@ index 815e64574..0d401ef43 100644
      // wait for the split backend to finish using the input before overwriting it
      if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
          ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-@@ -2467,6 +2606,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2534,6 +2673,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->n_backends = n_backends;
      sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
@@ -279,9 +279,9 @@ index 815e64574..0d401ef43 100644
 +        sched->n_copies = 1;
 +    }
  
-     // initialize hash table
-     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
-@@ -2528,6 +2672,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     ggml_backend_sched_set_graph_size(sched, graph_size);
+ 
+@@ -2580,6 +2724,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -293,7 +293,7 @@ index 815e64574..0d401ef43 100644
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6fc400444..4ed19c38b 100644
+index 344e9c818..2216b5727 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -3334,7 +3334,13 @@ llm_graph_cb llama_context::graph_get_cb() const {
@@ -312,7 +312,7 @@ index 6fc400444..4ed19c38b 100644
                  const auto & dev_layer = model.dev_layer(il);
                  for (const auto & backend : backends) {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8b8c27c0f..8f587d82c 100644
+index 89b34c2ab..61a61b382 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -4354,6 +4354,14 @@ void llm_graph_context::build_conv_state_store(

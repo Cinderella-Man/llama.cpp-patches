@@ -18,7 +18,7 @@ a message instead of the assert in output_reserve. Without the variable nothing 
  1 file changed, 20 insertions(+)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c4032dae0..6fc400444 100644
+index 802516be1..344e9c818 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -331,6 +331,20 @@ llama_context::llama_context(
