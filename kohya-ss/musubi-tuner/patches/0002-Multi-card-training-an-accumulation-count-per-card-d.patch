@@ -1,0 +1,149 @@
+From 65cb43b4cdbff3eedc04b67d0ef3ef28fba8a315 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:49:02 +0100
+Subject: [PATCH 2/2] Multi-card training: an accumulation count per card
+ (--ddp_rank_accumulation)
+
+For one training job across cards of different speed (for example an NVIDIA card and an AMD card through VRAMShare's
+library), each process can compute its own number of micro-batches between gradient exchanges:
+--ddp_rank_accumulation 7,6 has rank 0 accumulate 7 micro-batches and rank 1 six. The gradients are exchanged in one
+buffer, each card's mean weighted by its share of the micro-batches, so every update is the mean over all micro-batches
+of all cards and the cards keep identical weights.
+
+To keep the cards' collectives in step, in this mode:
+- a card syncs every k of its own micro-batches, never forced at the end of its data loader (the cards' data loaders
+  end at different steps);
+- the random state is not broadcast at the start of each pass over the data (a collective the cards would reach at
+  different steps; each card's sampler still shuffles each pass the same way);
+- training runs as one pass that cycles through the dataset until --max_train_steps, so the epoch-end barrier is
+  reached once, by every card, at the same step. Epoch-based saving and sampling do not apply.
+
+Measured with a Wan 2.1 T2V 1.3B LoRA (dim 32, fp16, 480x272 images) on an RTX 3060 (rank 0) and a Radeon RX 6800 XT
+(rank 1, ROCm) in one job: 4.23 images per second with 7,6, against 4.00 with an even 6,6 and 2.41 on the RTX 3060
+alone (1.76x); identical LoRA weights on both cards.
+---
+ .../training/accelerator_setup.py             | 16 ++++++++-
+ src/musubi_tuner/training/parser_common.py    | 11 ++++++
+ src/musubi_tuner/training/trainer_base.py     | 35 +++++++++++++++++--
+ 3 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/src/musubi_tuner/training/accelerator_setup.py b/src/musubi_tuner/training/accelerator_setup.py
+index fcc68b5..5e28144 100644
+--- a/src/musubi_tuner/training/accelerator_setup.py
++++ b/src/musubi_tuner/training/accelerator_setup.py
+@@ -132,8 +132,22 @@ def prepare_accelerator(args: argparse.Namespace) -> Accelerator:
+             dynamic=args.dynamo_dynamic,
+         )
+ 
++    # --ddp_rank_accumulation: each card syncs every k of its own micro-batches, never forced at the end of its data
++    # loader (the cards' data loaders end at different steps), and the random state is not broadcast at the start of
++    # each pass over the data (a collective the cards would reach at different steps; each card's sampler still shuffles
++    # each pass the same way)
++    ga_kwargs = {"gradient_accumulation_steps": args.gradient_accumulation_steps}
++    if getattr(args, "ddp_rank_accumulation", None):
++        from accelerate.utils import GradientAccumulationPlugin
++
++        ga_kwargs = {
++            "gradient_accumulation_plugin": GradientAccumulationPlugin(
++                num_steps=args.gradient_accumulation_steps, sync_with_dataloader=False
++            ),
++            "rng_types": [],
++        }
+     accelerator = Accelerator(
+-        gradient_accumulation_steps=args.gradient_accumulation_steps,
++        **ga_kwargs,
+         mixed_precision=args.mixed_precision if args.mixed_precision else None,
+         log_with=log_with,
+         project_dir=logging_dir,
+diff --git a/src/musubi_tuner/training/parser_common.py b/src/musubi_tuner/training/parser_common.py
+index b270ad5..4e7fe45 100644
+--- a/src/musubi_tuner/training/parser_common.py
++++ b/src/musubi_tuner/training/parser_common.py
+@@ -414,6 +414,17 @@ def _add_memory_args(parser: argparse.ArgumentParser) -> None:
+         " keep a CPU master copy of streamed weights and only copy Host->Device, never back. Removes the D2H transfer."
+         " / (実験的、ベース凍結＝LoRA学習専用) H2DのみのブロックスワップでD2H転送を行わない。",
+     )
++    parser.add_argument(
++        "--ddp_rank_accumulation",
++        type=str,
++        default=None,
++        help="multi-card training with cards of different speed: gradient accumulation steps per process, rank 0 first,"
++        " e.g. 7,6. Each card computes its own number of micro-batches between gradient exchanges, and the gradients are"
++        " weighted so that the update is the mean over all micro-batches of all cards. Overrides"
++        " --gradient_accumulation_steps. Training runs as one pass that cycles through the dataset until"
++        " --max_train_steps (epoch-based saving and sampling do not apply)."
++        " / 速度の異なるGPUでのマルチGPU学習：プロセスごとの勾配累積ステップ数（rank 0 から、例: 7,6）。",
++    )
+     parser.add_argument(
+         "--block_swap_holder",
+         type=str,
+diff --git a/src/musubi_tuner/training/trainer_base.py b/src/musubi_tuner/training/trainer_base.py
+index d261c3d..8684361 100644
+--- a/src/musubi_tuner/training/trainer_base.py
++++ b/src/musubi_tuner/training/trainer_base.py
+@@ -1466,6 +1466,15 @@ class NetworkTrainer:
+ 
+         session_id, training_started_at = self._init_session(args)
+         train_dataset_group, collator, current_epoch = self._build_dataset(args)
++        # --ddp_rank_accumulation: each card its own accumulation count (cards of different speed in one job)
++        self._rank_accum = None
++        if getattr(args, "ddp_rank_accumulation", None):
++            counts = [int(x) for x in args.ddp_rank_accumulation.split(",")]
++            world = int(os.environ.get("WORLD_SIZE", "1"))
++            if len(counts) != world or min(counts) < 1:
++                raise ValueError(f"--ddp_rank_accumulation needs one count of at least 1 per process ({world}): {counts}")
++            self._rank_accum = counts
++            args.gradient_accumulation_steps = counts[int(os.environ.get("RANK", "0"))]
+         accelerator, weight_dtype, dit_dtype, dit_weight_dtype, vae_dtype = self._prepare_accelerator_and_dtypes(args)
+         sample_parameters, sample_resources = self.prepare_sampling(args, accelerator, vae_dtype)
+         transformer = self._load_dit_and_swap(args, accelerator, dit_weight_dtype)
+@@ -1937,6 +1946,10 @@ class NetworkTrainer:
+         # epoch数を計算する
+         num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
+         num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
++        if self._rank_accum:
++            # the cards reach their epoch ends at different steps: one pass that cycles through the data until
++            # max_train_steps, so the epoch-end barrier is reached once, by every card, at the same step
++            num_train_epochs = 1
+ 
+         # 学習する
+         # total_batch_size = args.train_batch_size * accelerator.num_processes * args.gradient_accumulation_steps
+@@ -2173,7 +2186,12 @@ class NetworkTrainer:
+ 
+             accelerator.unwrap_model(network).on_epoch_start(transformer)
+ 
+-            for step, batch in enumerate(train_dataloader):
++            batches = train_dataloader
++            if self._rank_accum:
++                import itertools
++
++                batches = itertools.chain.from_iterable(train_dataloader for _ in itertools.count())
++            for step, batch in enumerate(batches):
+                 # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
+ 
+                 latents = batch["latents"]
+@@ -2206,7 +2224,20 @@ class NetworkTrainer:
+                     if accelerator.sync_gradients:
+                         # self.all_reduce_network(accelerator, network)  # sync DDP grad manually
+                         state = accelerate.PartialState()
+-                        if state.distributed_type != accelerate.DistributedType.NO:
++                        if state.distributed_type != accelerate.DistributedType.NO and self._rank_accum:
++                            # every gradient in one buffer, one all-reduce: each card's gradient is the mean over its
++                            # own k micro-batches; weighted by k / (sum of k) and summed, the result is the mean over
++                            # all micro-batches of all cards
++                            grads = [p.grad for p in network.parameters() if p.grad is not None]
++                            w = self._rank_accum[accelerator.process_index] / sum(self._rank_accum)
++                            flat = torch.cat([g.reshape(-1) for g in grads]).mul_(w)
++                            torch.distributed.all_reduce(flat)
++                            off = 0
++                            for g in grads:
++                                n = g.numel()
++                                g.copy_(flat[off : off + n].view_as(g))
++                                off += n
++                        elif state.distributed_type != accelerate.DistributedType.NO:
+                             for param in network.parameters():
+                                 if param.grad is not None:
+                                     param.grad = accelerator.reduce(param.grad, reduction="mean")
+-- 
+2.53.0
+
